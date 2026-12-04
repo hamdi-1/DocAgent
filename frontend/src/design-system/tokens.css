@@ -1,0 +1,146 @@
+/* DocAgent — L'Atelier Éditorial de Précision
+ * Design tokens sémantiques (clair / sombre), contraste WCAG AA+ vérifié.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #f4f3ef;
+  --bg-surface: #ffffff;
+  --bg-subtle: #eceae3;
+  --bg-elevated: #ffffff;
+
+  /* Bordures */
+  --border-default: #dddad0;
+  --border-strong: #c2beb2;
+  --border-subtle: #e9e6de;
+
+  /* Typographie (contraste >= 4.5:1 sur canvas et surface) */
+  --text-primary: #181a18;
+  --text-secondary: #484c46;
+  --text-muted: #5a5f58;
+
+  /* Accents */
+  --accent-primary: #1e4d6b;
+  --accent-primary-hover: #163b53;
+  --accent-primary-soft: #e7f0f6;
+  --accent-primary-fg: #ffffff;
+
+  /* Signature IA / Traçabilité / Citations */
+  --accent-ai: #9c4a2f;
+  --accent-ai-soft: #f7eae4;
+  --accent-ai-border: #dfb8a8;
+
+  /* États sémantiques */
+  --status-pending: #8a5110;
+  --status-pending-bg: #fdf4e7;
+  --status-pending-border: #ead0a7;
+
+  --status-accepted: #156348;
+  --status-accepted-bg: #e8f6f0;
+  --status-accepted-border: #add8c6;
+
+  --status-rejected: #a32f2f;
+  --status-rejected-bg: #fceeee;
+  --status-rejected-border: #e8bcbc;
+
+  --status-neutral: #4b525c;
+  --status-neutral-bg: #edf0f3;
+  --status-neutral-border: #cfd6de;
+
+  /* Ombres sobres */
+  --shadow-xs: 0 1px 2px rgba(24, 26, 24, 0.04);
+  --shadow-sm: 0 4px 12px rgba(24, 26, 24, 0.05);
+  --shadow-overlay: 0 20px 50px rgba(15, 18, 22, 0.18);
+
+  /* Polices */
+  --font-sans: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Source Serif 4', 'Iowan Old Style', Georgia, Cambria, 'Times New Roman', serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Mouvement */
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --duration-panel: 240ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root.dark {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #111315;
+  --bg-surface: #181b1f;
+  --bg-subtle: #20242a;
+  --bg-elevated: #232830;
+
+  /* Bordures */
+  --border-default: #2b3139;
+  --border-strong: #3e4652;
+  --border-subtle: #22272e;
+
+  /* Typographie */
+  --text-primary: #f1f3f5;
+  --text-secondary: #b8c0ca;
+  --text-muted: #919aa6;
+
+  /* Accents */
+  --accent-primary: #67a7d1;
+  --accent-primary-hover: #83bce0;
+  --accent-primary-soft: #1a2d3b;
+  --accent-primary-fg: #0b141a;
+
+  /* Signature IA */
+  --accent-ai: #e09172;
+  --accent-ai-soft: #31211b;
+  --accent-ai-border: #5e3b2e;
+
+  /* États sémantiques */
+  --status-pending: #e8b364;
+  --status-pending-bg: #2c2315;
+  --status-pending-border: #594425;
+
+  --status-accepted: #63c7a1;
+  --status-accepted-bg: #152922;
+  --status-accepted-border: #255241;
+
+  --status-rejected: #f28b82;
+  --status-rejected-bg: #2e1818;
+  --status-rejected-border: #5c2d2d;
+
+  --status-neutral: #9fa8b4;
+  --status-neutral-bg: #23272e;
+  --status-neutral-border: #39404b;
+
+  /* Ombres */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-sm: 0 6px 16px rgba(0, 0, 0, 0.28);
+  --shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+@keyframes docagent-highlight-pulse {
+  0% {
+    background-color: color-mix(in srgb, var(--accent-ai) 26%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-ai) 45%, transparent);
+  }
+  100% {
+    background-color: color-mix(in srgb, var(--accent-ai) 10%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-ai) 22%, transparent);
+  }
+}
+
+.segment-highlighted {
+  animation: docagent-highlight-pulse 1.3s var(--ease-standard) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

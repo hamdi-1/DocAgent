@@ -1,0 +1,20 @@
+langue: fr
+theme: general
+glossaire:
+  IA: intelligence artificielle
+  API: interface de programmation
+categories_autorisees:
+  - structure
+  - redaction
+  - style
+  - coherence_date
+  - coherence_chiffre
+  - terminologie
+  - logique
+  - repetition
+  - hors_sujet
+gravites_autorisees:
+  - information
+  - mineure
+  - majeure
+  - critique

@@ -1,0 +1,10 @@
+ordre_repli:
+  - gemini
+  - heuristique
+fournisseurs:
+  gemini:
+    actif: false
+    mode: complet
+  heuristique:
+    actif: true
+    mode: heuristique

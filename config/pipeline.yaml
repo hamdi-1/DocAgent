@@ -1,0 +1,20 @@
+# Valeurs par defaut experimentales (DEC-006)
+taille_max_fichier_octets: 2097152
+nombre_max_segments: 500
+longueur_max_segment_caracteres: 1200
+pagination_limite_defaut: 50
+pagination_limite_max: 200
+recherche_k_defaut: 5
+recherche_k_max: 50
+ratio_edition_alerte: 0.65
+duree_max_analyse_secondes: 30.0
+iterations_max_boucle: 1
+gemini_delai_max_secondes: 20.0
+gemini_nombre_max_sources: 12
+gemini_nombre_max_propositions: 12
+limite_sessions_par_minute: 30
+limite_imports_session_par_heure: 10
+limite_imports_global_par_jour: 100
+limite_analyses_session_par_jour: 10
+limite_analyses_global_par_jour: 100
+limite_ecritures_session_par_minute: 90

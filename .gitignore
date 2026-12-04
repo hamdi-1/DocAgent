@@ -1,0 +1,94 @@
+# =============================================================================
+# DocAgent — Regles d'exclusion Git (Python, Windows / Linux / macOS, Securite)
+# =============================================================================
+
+# --- Environnements virtuels Python ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Bytecode et fichiers compiles Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+
+# --- Packaging, distribution et installation editable ---
+build/
+dist/
+downloads/
+eggs/
+.eggs/
+/lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+src/*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# --- Caches de tests, couverture et qualite statique ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+
+# --- Secrets, cles et variables d'environnement locales ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+
+# --- Journaux, traces et fichiers temporaires ---
+*.log
+logs/
+tmp/
+temp/
+*.sqlite
+*.sqlite3
+*.db
+
+# --- Configurations locales d'IDE et d'editeurs ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+
+# --- Fichiers systeme Windows et macOS ---
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# --- Dossiers d'outils locaux et documents internes (DEC-009) ---
+# Exclus par defaut afin d'empecher toute publication involontaire de prompts,
+# consignes internes ou brouillons de gouvernance sans arbitrage du proprietaire.
+.gemini/
+AGENTS.md
+DECISIONS.md
+PROJECT.md
+TESTING.md
