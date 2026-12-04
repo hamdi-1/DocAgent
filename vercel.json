@@ -4,7 +4,7 @@
     "app": {
       "root": ".",
       "framework": "fastapi",
-      "entrypoint": "src/docagent/asgi:app"
+      "entrypoint": "src/docagent/asgi.py"
     },
     "frontend": {
       "root": "frontend",
