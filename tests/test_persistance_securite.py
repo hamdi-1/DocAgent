@@ -1597,6 +1597,606 @@ def test_p1_bm25_classement_cible_sans_structure_scission_et_repli_gemini(
     assert reconstructions == []
 
 
+def test_p2_synthese_dans_dag_une_seule_execution_et_ordre_topologique(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifie que synthese s'execute une seule fois dans le DAG apres verificateur avec BM25 partage."""
+    import asyncio
+
+    from docagent.agents.heuristiques import (
+        ContexteVerifieSynthese,
+        ResultatSynthese,
+        executer_agent_synthese,
+        executer_agent_verificateur,
+    )
+    from docagent.noyau.schemas import RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.recherche.bm25 import IndexBM25
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = (
+        b"# Projet P2\n\n"
+        b"Dans le but de livrer en 2025, le budget est de 1000 euros.\n\n"
+        b"Le cout final en 2026 est de 2000 euros.\n"
+    )
+    doc = mod_coord.importer_document(depot, "dag_p2.md", contenu, configuration)
+
+    ordre_execution: list[str] = []
+    appels_synthese: list[int] = []
+    constructions_bm25: list[IndexBM25] = []
+    classe_bm25 = IndexBM25
+
+    def _compteur_bm25(segments: list[Segment]) -> IndexBM25:
+        inst = classe_bm25(segments)
+        constructions_bm25.append(inst)
+        return inst
+
+    def _verif_trace(*args: Any, **kwargs: Any) -> Any:
+        ordre_execution.append("verificateur")
+        return executer_agent_verificateur(*args, **kwargs)
+
+    def _synthese_trace(
+        document: Any,
+        version_obj: Any,
+        segments: list[Segment],
+        contexte_verifie: ContexteVerifieSynthese,
+        annulation: Any = None,
+        index_bm25: IndexBM25 | None = None,
+    ) -> ResultatSynthese:
+        ordre_execution.append("synthese")
+        appels_synthese.append(1)
+        assert index_bm25 is not None
+        return executer_agent_synthese(
+            document,
+            version_obj,
+            segments,
+            contexte_verifie,
+            annulation=annulation,
+            index_bm25=index_bm25,
+        )
+
+    monkeypatch.setattr(mod_coord, "IndexBM25", _compteur_bm25)
+
+    analyse = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "verificateur": _verif_trace,
+                "synthese": _synthese_trace,
+            },
+        )
+    )
+
+    assert analyse.etat == "terminee"
+    assert len(constructions_bm25) == 1
+    assert len(appels_synthese) == 1
+    assert ordre_execution == ["verificateur", "synthese"]
+
+    noms_taches = [t.nom for t in analyse.taches]
+    assert "verificateur" in noms_taches
+    assert "synthese" in noms_taches
+    assert noms_taches.index("verificateur") < noms_taches.index("synthese")
+
+    tache_syn = next(t for t in analyse.taches if t.nom == "synthese")
+    assert tache_syn.etat == "terminee"
+    assert tache_syn.mode_traitement == "heuristique"
+    assert analyse.synthese is not None
+    assert "Bilan verifie" in analyse.synthese
+
+
+def test_p2_synthese_consomme_uniquement_resultats_verifies_et_trace_preuves() -> None:
+    """Verifie que la synthese ne recoit jamais de proposition ou constat non verifie."""
+    import asyncio
+
+    from docagent.agents.heuristiques import (
+        ContexteVerifieSynthese,
+        ResultatSynthese,
+        executer_agent_synthese,
+    )
+    from docagent.noyau.schemas import (
+        Constat,
+        EntreeHistorique,
+        PositionExtrait,
+        Preuve,
+        Proposition,
+        RequeteAnalyse,
+        horodatage_utc,
+    )
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = b"# Budget\n\nLe budget valide pour 2026 est de 1500 euros.\n"
+    doc = mod_coord.importer_document(depot, "verif_synthese.md", contenu, configuration)
+    seg = depot.segments[(doc.doc_id, 1)][0]
+    maintenant = horodatage_utc()
+
+    def _editeur_mixte(*_args: Any, **_kwargs: Any) -> list[Proposition]:
+        return [
+            Proposition(
+                proposition_id="prop_valide_p2",
+                doc_id=doc.doc_id,
+                version_base=1,
+                segment_id=seg.segment_id,
+                extrait_original="1500 euros",
+                position_extrait=PositionExtrait(debut=33, fin=43),
+                texte_propose="1 500 euros",
+                justification="Formatage typographique du montant.",
+                categorie="style",
+                gravite="mineure",
+                portee="textuelle",
+                preuves=[Preuve(segment_id=seg.segment_id, extrait="1500 euros", score_fusion=1.0)],
+                niveau_confiance="moyenne",
+                agent_emetteur="editeur",
+                mode_traitement="heuristique",
+                etat="en_attente",
+                historique=[
+                    EntreeHistorique(etat="en_attente", motif="test", horodatage=maintenant, acteur="agent")
+                ],
+            ),
+            Proposition(
+                proposition_id="prop_fausse_p2",
+                doc_id=doc.doc_id,
+                version_base=1,
+                segment_id=seg.segment_id,
+                extrait_original="1500 euros",
+                position_extrait=PositionExtrait(debut=33, fin=43),
+                texte_propose="9999 euros",
+                justification="Proposition appuyee sur une preuve inventee.",
+                categorie="style",
+                gravite="majeure",
+                portee="textuelle",
+                preuves=[Preuve(segment_id=seg.segment_id, extrait="montant inexistant", score_fusion=1.0)],
+                niveau_confiance="faible",
+                agent_emetteur="editeur",
+                mode_traitement="heuristique",
+                etat="en_attente",
+                historique=[
+                    EntreeHistorique(etat="en_attente", motif="test", horodatage=maintenant, acteur="agent")
+                ],
+            ),
+        ]
+
+    def _coherence_mixte(*_args: Any, **_kwargs: Any) -> tuple[list[Proposition], list[Constat]]:
+        return (
+            [],
+            [
+                Constat(
+                    constat_id="cst_valide_p2",
+                    agent_emetteur="coherence",
+                    description="Annee 2026 confirmee dans le budget.",
+                    preuves=[Preuve(segment_id=seg.segment_id, extrait="2026", score_fusion=1.0)],
+                ),
+                Constat(
+                    constat_id="cst_invalide_p2",
+                    agent_emetteur="coherence",
+                    description="Constat non verifie a ecarter.",
+                    preuves=[Preuve(segment_id="seg_inexistant", extrait="faux", score_fusion=1.0)],
+                ),
+            ],
+        )
+
+    contextes_recus: list[ContexteVerifieSynthese] = []
+    resultats_synthese: list[ResultatSynthese] = []
+
+    def _synthese_capture(
+        document: Any,
+        version_obj: Any,
+        segments: list[Segment],
+        contexte_verifie: ContexteVerifieSynthese,
+        annulation: Any = None,
+        index_bm25: Any = None,
+    ) -> ResultatSynthese:
+        contextes_recus.append(contexte_verifie)
+        res = executer_agent_synthese(
+            document,
+            version_obj,
+            segments,
+            contexte_verifie,
+            annulation=annulation,
+            index_bm25=index_bm25,
+        )
+        resultats_synthese.append(res)
+        return res
+
+    analyse = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "editeur": _editeur_mixte,
+                "coherence": _coherence_mixte,
+                "synthese": _synthese_capture,
+            },
+        )
+    )
+
+    assert analyse.etat == "terminee"
+    assert len(contextes_recus) == 1
+    ctx = contextes_recus[0]
+    assert [p.proposition_id for p in ctx.propositions_verifiees] == ["prop_valide_p2"]
+    assert [c.constat_id for c in ctx.constats_verifies] == ["cst_valide_p2"]
+    assert ctx.propositions_ecartees == 1
+    assert len(ctx.constats_ecartes) == 1
+    assert len(ctx.preuves_verifiees) >= 2
+    for pr in ctx.preuves_verifiees:
+        assert pr.segment_id == seg.segment_id
+        assert pr.extrait in seg.texte
+
+    assert len(resultats_synthese) == 1
+    assert len(resultats_synthese[0].preuves_utilisees) >= 2
+    assert analyse.synthese is not None
+    assert "Elements ecartes par le verificateur" in analyse.synthese
+
+
+def test_p2_synthese_echec_annulation_et_absence_resultat_verificateur() -> None:
+    """Verifie que synthese ne produit jamais de succes normal si le verificateur echoue, est annule ou absent."""
+    import asyncio
+    import threading
+    import time
+
+    from docagent.noyau.schemas import RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = b"# Rapport\n\nLe budget est de 1000 euros en 2025.\n"
+
+    # 1. Echec du verificateur -> synthese en echec DEPENDANCE_ECHOUEE, non executee
+    doc1 = mod_coord.importer_document(depot, "verif_echec.md", contenu, configuration)
+    appels_syn_1: list[int] = []
+
+    def _verif_echec(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("Panne simulee du verificateur")
+
+    def _syn_compteur(*_args: Any, **_kwargs: Any) -> Any:
+        appels_syn_1.append(1)
+        return "Synthese indue"
+
+    ana_echec = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc1.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "verificateur": _verif_echec,
+                "synthese": _syn_compteur,
+            },
+        )
+    )
+    assert ana_echec.etat == "terminee_avec_erreurs_partielles"
+    assert ana_echec.synthese is None
+    assert appels_syn_1 == []
+    taches_1 = {t.nom: t for t in ana_echec.taches}
+    assert taches_1["verificateur"].etat == "echec"
+    assert taches_1["synthese"].etat == "echec"
+    assert taches_1["synthese"].erreur is not None
+    assert taches_1["synthese"].erreur["code"] == "DEPENDANCE_ECHOUEE"
+
+    # 2. Verificateur ne retourne aucun resultat exploitable (None) -> synthese en echec DEPENDANCE_ECHOUEE
+    doc2 = mod_coord.importer_document(depot, "verif_none.md", contenu, configuration)
+    appels_syn_2: list[int] = []
+
+    def _verif_vide(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    def _syn_compteur_2(*_args: Any, **_kwargs: Any) -> Any:
+        appels_syn_2.append(1)
+        return "Synthese indue"
+
+    ana_none = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc2.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "verificateur": _verif_vide,
+                "synthese": _syn_compteur_2,
+            },
+        )
+    )
+    assert ana_none.etat == "terminee_avec_erreurs_partielles"
+    assert ana_none.synthese is None
+    assert appels_syn_2 == []
+    taches_2 = {t.nom: t for t in ana_none.taches}
+    assert taches_2["synthese"].etat == "echec"
+    assert taches_2["synthese"].erreur is not None
+    assert taches_2["synthese"].erreur["code"] == "DEPENDANCE_ECHOUEE"
+
+    # 3. Verificateur exclu explicitement de requete.agents -> synthese refusee (DEPENDANCE_ECHOUEE)
+    doc3 = mod_coord.importer_document(depot, "verif_exclu.md", contenu, configuration)
+    appels_syn_3: list[int] = []
+
+    def _syn_compteur_3(*_args: Any, **_kwargs: Any) -> Any:
+        appels_syn_3.append(1)
+        return "Synthese indue"
+
+    ana_exclu = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc3.doc_id,
+            RequeteAnalyse(version=1, agents=["editeur", "synthese"]),
+            configuration,
+            executeurs_personnalises={"synthese": _syn_compteur_3},
+        )
+    )
+    assert ana_exclu.etat == "terminee_avec_erreurs_partielles"
+    assert ana_exclu.synthese is None
+    assert appels_syn_3 == []
+    taches_3 = {t.nom: t for t in ana_exclu.taches}
+    assert taches_3["verificateur"].etat == "ignoree"
+    assert taches_3["synthese"].etat == "echec"
+    assert taches_3["synthese"].erreur is not None
+    assert taches_3["synthese"].erreur["code"] == "DEPENDANCE_ECHOUEE"
+
+    # 4. Annulation pendant le verificateur -> synthese marquee annulee et non executee
+    doc4 = mod_coord.importer_document(depot, "verif_annul.md", contenu, configuration)
+    verif_demarre = threading.Event()
+    appels_syn_4: list[int] = []
+
+    def _verif_lent(
+        propositions: Any,
+        _segments_par_id: Any,
+        _cfg: Any,
+        annulation: threading.Event | None = None,
+        **_kwargs: Any,
+    ) -> Any:
+        verif_demarre.set()
+        debut = time.monotonic()
+        while time.monotonic() - debut < 1.0:
+            if annulation is not None and annulation.is_set():
+                break
+            time.sleep(0.01)
+        return propositions
+
+    def _syn_compteur_4(*_args: Any, **_kwargs: Any) -> Any:
+        appels_syn_4.append(1)
+        return "Synthese indue"
+
+    async def _scenario_annulation() -> Any:
+        tache_ana = asyncio.create_task(
+            mod_coord.lancer_analyse(
+                depot,
+                doc4.doc_id,
+                RequeteAnalyse(version=1),
+                configuration,
+                executeurs_personnalises={
+                    "verificateur": _verif_lent,
+                    "synthese": _syn_compteur_4,
+                },
+            )
+        )
+        while not verif_demarre.is_set():
+            await asyncio.sleep(0.01)
+        analyse_id = depot.analyses_par_doc[doc4.doc_id][-1]
+        mod_coord.annuler_analyse(depot, analyse_id)
+        return await tache_ana
+
+    ana_annul = asyncio.run(_scenario_annulation())
+    assert ana_annul.etat == "annulee"
+    assert ana_annul.synthese is None
+    assert appels_syn_4 == []
+    taches_4 = {t.nom: t for t in ana_annul.taches}
+    assert taches_4["synthese"].etat == "annulee"
+
+
+def test_p2_synthese_gemini_avec_repli_dans_dag_et_contexte_verifie() -> None:
+    """Verifie executer_synthese_avec_repli dans le DAG en mode complet puis en repli heuristique."""
+    import asyncio
+
+    from docagent.noyau.schemas import RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = (
+        b"# Projet Gemini P2\n\n"
+        b"Dans le but de livrer, le budget est de 1000 euros en 2025.\n\n"
+        b"Le cout est de 2000 euros en 2026.\n"
+    )
+    doc = mod_coord.importer_document(depot, "gemini_p2.md", contenu, configuration)
+    prompts_synthese: list[str] = []
+
+    class FauxInteractionsOk:
+        def create(self, **parametres: Any) -> SimpleNamespace:
+            entree = str(parametres["input"])
+            if "Redige en francais une synthese" in entree:
+                prompts_synthese.append(entree)
+                return SimpleNamespace(
+                    output_text=json.dumps(
+                        {"synthese": "Synthese IA P2 basee sur resultats verifies."}
+                    )
+                )
+            return SimpleNamespace(output_text=json.dumps({"propositions": []}))
+
+    adaptateur_ok = AdaptateurGemini(
+        cle_api="cle-de-test-non-reelle",
+        modele="modele-test",
+        delai_max_secondes=2.0,
+        nombre_max_sources=4,
+        nombre_max_propositions=4,
+        client=SimpleNamespace(interactions=FauxInteractionsOk()),
+    )
+    ana_ok = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "synthese": adaptateur_ok.executer_synthese_avec_repli
+            },
+        )
+    )
+    assert ana_ok.etat == "terminee"
+    assert ana_ok.mode_traitement == "complet"
+    assert ana_ok.synthese == "Synthese IA P2 basee sur resultats verifies."
+    assert len(prompts_synthese) == 1
+    assert "Propositions verifiees (JSON):" in prompts_synthese[0]
+    tache_syn_ok = next(t for t in ana_ok.taches if t.nom == "synthese")
+    assert tache_syn_ok.etat == "terminee"
+    assert tache_syn_ok.mode_traitement == "complet"
+
+    class FauxInteractionsPanne:
+        def create(self, **_parametres: Any) -> SimpleNamespace:
+            raise RuntimeError("Fournisseur indisponible")
+
+    adaptateur_panne = AdaptateurGemini(
+        cle_api="cle-de-test-non-reelle",
+        modele="modele-test",
+        delai_max_secondes=2.0,
+        nombre_max_sources=4,
+        nombre_max_propositions=4,
+        client=SimpleNamespace(interactions=FauxInteractionsPanne()),
+    )
+    ana_repli = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "synthese": adaptateur_panne.executer_synthese_avec_repli
+            },
+        )
+    )
+    assert ana_repli.etat == "terminee"
+    assert ana_repli.mode_traitement == "heuristique"
+    assert ana_repli.synthese is not None
+    assert "mode heuristique" in ana_repli.synthese
+    tache_syn_repli = next(t for t in ana_repli.taches if t.nom == "synthese")
+    assert tache_syn_repli.etat == "terminee"
+    assert tache_syn_repli.mode_traitement == "heuristique"
+    assert tache_syn_repli.erreur is not None
+    assert tache_syn_repli.erreur["code"] == "FOURNISSEUR_INDISPONIBLE"
+
+
+def test_p2_repli_trace_executeur_synthese_vide_ou_none() -> None:
+    """Verifie que les executeurs synthese retournant '' ou None declenchent un repli trace distinct."""
+    import asyncio
+
+    from docagent.noyau.schemas import RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = b"# Note\n\nLe budget initial est de 1000 euros en 2025.\n"
+
+    for libelle, retour in (("vide", ""), ("none", None)):
+        doc = mod_coord.importer_document(
+            depot, f"repli_{libelle}.md", contenu, configuration
+        )
+
+        def _synthese_nulle(*_args: Any, _val: Any = retour, **_kwargs: Any) -> Any:
+            return _val
+
+        analyse = asyncio.run(
+            mod_coord.lancer_analyse(
+                depot,
+                doc.doc_id,
+                RequeteAnalyse(version=1),
+                configuration,
+                executeurs_personnalises={"synthese": _synthese_nulle},
+            )
+        )
+        assert analyse.etat == "terminee"
+        assert analyse.synthese is not None
+        assert "mode heuristique" in analyse.synthese
+        assert "Bilan verifie" in analyse.synthese
+        tache_syn = next(t for t in analyse.taches if t.nom == "synthese")
+        assert tache_syn.etat == "terminee"
+        assert tache_syn.mode_traitement == "heuristique"
+        assert tache_syn.erreur is not None
+        assert tache_syn.erreur["code"] == "SYNTHESE_VIDE_REPLI_HEURISTIQUE"
+
+
+def test_p2_appel_direct_generer_synthese_filtre_constats_non_verifies() -> None:
+    """Verifie qu'un appel direct a generer_synthese (contexte_verifie=None) exclut toute preuve invalide."""
+    from docagent.noyau.schemas import Constat, PositionSource, Preuve
+
+    seg = Segment(
+        segment_id="seg_direct_1",
+        doc_id="doc_direct",
+        version=1,
+        chemin_section=["Budget"],
+        ordre=1,
+        texte="Le budget valide pour 2026 est de 1500 euros.",
+        hash_contenu="h_direct_1",
+        position_source=PositionSource(debut=0, fin=45, paragraphe=1),
+    )
+    prompts_recus: list[str] = []
+
+    class FauxInteractionsCapture:
+        def create(self, **parametres: Any) -> SimpleNamespace:
+            prompts_recus.append(str(parametres["input"]))
+            return SimpleNamespace(
+                output_text=json.dumps({"synthese": "Synthese directe securisee."})
+            )
+
+    adaptateur = AdaptateurGemini(
+        cle_api="cle-de-test-non-reelle",
+        modele="modele-test",
+        delai_max_secondes=2.0,
+        nombre_max_sources=4,
+        nombre_max_propositions=4,
+        client=SimpleNamespace(interactions=FauxInteractionsCapture()),
+    )
+
+    constats_mixtes = [
+        Constat(
+            constat_id="cst_ok",
+            agent_emetteur="coherence",
+            description="Constat valide sur 1500 euros.",
+            preuves=[Preuve(segment_id="seg_direct_1", extrait="1500 euros", score_fusion=1.0)],
+        ),
+        Constat(
+            constat_id="cst_sans_preuve",
+            agent_emetteur="coherence",
+            description="CONSTAT_INTERDIT_SANS_PREUVE",
+            preuves=[],
+        ),
+        Constat(
+            constat_id="cst_extrait_faux",
+            agent_emetteur="coherence",
+            description="CONSTAT_INTERDIT_EXTRAIT_FAUX",
+            preuves=[Preuve(segment_id="seg_direct_1", extrait="9999 euros", score_fusion=1.0)],
+        ),
+        Constat(
+            constat_id="cst_seg_inconnu",
+            agent_emetteur="coherence",
+            description="CONSTAT_INTERDIT_SEG_INCONNU",
+            preuves=[Preuve(segment_id="seg_inconnu", extrait="1500 euros", score_fusion=1.0)],
+        ),
+    ]
+
+    synthese_1 = adaptateur.generer_synthese([seg], constats_mixtes)
+    assert synthese_1 == "Synthese directe securisee."
+    assert len(prompts_recus) == 1
+    assert "Constat valide sur 1500 euros." in prompts_recus[0]
+    assert "CONSTAT_INTERDIT_SANS_PREUVE" not in prompts_recus[0]
+    assert "CONSTAT_INTERDIT_EXTRAIT_FAUX" not in prompts_recus[0]
+    assert "CONSTAT_INTERDIT_SEG_INCONNU" not in prompts_recus[0]
+
+    # Cas ou aucun constat valide ne subsiste : liste vide explicite, aucune donnee non verifiee
+    synthese_2 = adaptateur.generer_synthese([seg], constats_mixtes[1:])
+    assert synthese_2 == "Synthese directe securisee."
+    assert len(prompts_recus) == 2
+    assert "\nConstats releves (JSON):\n[]" in prompts_recus[1]
+
+
 
 
 

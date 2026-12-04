@@ -12,20 +12,26 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from docagent.agents.heuristiques import (
+    ContexteVerifieSynthese,
+    ResultatSynthese,
+    construire_contexte_verifie_synthese,
     executer_agent_coherence,
     executer_agent_editeur,
     executer_agent_structurer,
+    executer_agent_synthese,
 )
 from docagent.noyau.configuration import ConfigurationGlobale
 from docagent.noyau.schemas import (
     Constat,
     DetailStructurel,
+    Document,
     EntreeHistorique,
     PositionExtrait,
     Preuve,
     Proposition,
     ResultatAgent,
     Segment,
+    Version,
     horodatage_utc,
 )
 from docagent.recherche.bm25 import IndexBM25
@@ -827,18 +833,34 @@ class AdaptateurGemini:
         constats: list[Constat],
         annulation: threading.Event | None = None,
         index_bm25: IndexBM25 | None = None,
+        contexte_verifie: ContexteVerifieSynthese | None = None,
     ) -> str:
-        """Genere une synthese concise et fidele du document via Gemini."""
-        requetes_constats = [
+        """Genere une synthese concise et fidele du document via Gemini sur resultats verifies."""
+        contexte_effectif = (
+            contexte_verifie
+            if contexte_verifie is not None
+            else construire_contexte_verifie_synthese(
+                [],
+                constats,
+                {segment.segment_id: segment for segment in segments},
+            )
+        )
+        constats_sources = list(contexte_effectif.constats_verifies)
+        propositions_sources = list(contexte_effectif.propositions_verifiees)
+        requetes_supplementaires = [
             c.description.replace(_MARQUEUR_AVERTISSEMENT_VERIF, "").strip()
-            for c in constats[:4]
+            for c in constats_sources[:4]
+        ] + [
+            p.justification.strip()
+            for p in propositions_sources[:4]
+            if p.justification.strip()
         ]
         passages_tries = self._selectionner_passages_bm25(
             segments,
             annulation=annulation,
             index_bm25=index_bm25,
             role="synthese",
-            requetes_supplementaires=requetes_constats,
+            requetes_supplementaires=requetes_supplementaires,
         )
         if not passages_tries:
             return ""
@@ -850,7 +872,7 @@ class AdaptateurGemini:
             }
             for segment, _rang, _score in passages_tries
         ]
-        resume_constats = [c.description for c in constats[:6]]
+        resume_constats = [c.description for c in constats_sources[:6]]
         demande = (
             "Redige en francais une synthese concise, structuree et strictement fidele "
             "au document a partir des passages fournis (3 a 6 phrases maximum : objet "
@@ -862,5 +884,77 @@ class AdaptateurGemini:
             + "\nConstats releves (JSON):\n"
             + json.dumps(resume_constats, ensure_ascii=False, separators=(",", ":"))
         )
+        if propositions_sources:
+            resume_propositions = [
+                {
+                    "categorie": p.categorie,
+                    "gravite": p.gravite,
+                    "agent_emetteur": p.agent_emetteur,
+                    "justification": p.justification,
+                    "segments_preuves": sorted({pr.segment_id for pr in p.preuves}),
+                }
+                for p in propositions_sources[:6]
+            ]
+            demande += (
+                "\nPropositions verifiees (JSON):\n"
+                + json.dumps(resume_propositions, ensure_ascii=False, separators=(",", ":"))
+            )
         sortie = self._appeler_sortie_structuree(demande, SortieSyntheseGemini)
         return sortie.synthese.strip()
+
+    def executer_synthese_avec_repli(
+        self,
+        document: Document | None,
+        version_obj: Version | None,
+        segments: list[Segment],
+        contexte_verifie: ContexteVerifieSynthese,
+        annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
+    ) -> ResultatSynthese:
+        """Execute la synthese via Gemini sur contexte verifie avec repli heuristique."""
+        if annulation is not None and annulation.is_set():
+            return ResultatSynthese(synthese="", mode_traitement="heuristique")
+        try:
+            texte = self.generer_synthese(
+                segments,
+                list(contexte_verifie.constats_verifies),
+                annulation=annulation,
+                index_bm25=index_bm25,
+                contexte_verifie=contexte_verifie,
+            )
+        except ErreurFournisseurGemini as exc:
+            JOURNAL.warning("Repli synthese Gemini vers heuristique (code=%s)", exc.code)
+            repli = executer_agent_synthese(
+                document,
+                version_obj,
+                segments,
+                contexte_verifie,
+                annulation=annulation,
+                index_bm25=index_bm25,
+            )
+            return ResultatSynthese(
+                synthese=repli.synthese,
+                mode_traitement="heuristique",
+                preuves_utilisees=repli.preuves_utilisees,
+                code_degradation=exc.code,
+            )
+        if not texte:
+            repli_vide = executer_agent_synthese(
+                document,
+                version_obj,
+                segments,
+                contexte_verifie,
+                annulation=annulation,
+                index_bm25=index_bm25,
+            )
+            return ResultatSynthese(
+                synthese=repli_vide.synthese,
+                mode_traitement="heuristique",
+                preuves_utilisees=repli_vide.preuves_utilisees,
+                code_degradation="SYNTHESE_VIDE_REPLI_HEURISTIQUE",
+            )
+        return ResultatSynthese(
+            synthese=texte,
+            mode_traitement="complet",
+            preuves_utilisees=contexte_verifie.preuves_verifiees,
+        )

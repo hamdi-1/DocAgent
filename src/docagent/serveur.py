@@ -99,7 +99,7 @@ def lancer_serveur() -> None:
             "editeur": adaptateur_gemini.executer_avec_repli,
             "coherence": adaptateur_gemini.executer_coherence_avec_repli,
             "structurer": adaptateur_gemini.executer_structurer_avec_repli,
-            "synthese": adaptateur_gemini.generer_synthese,
+            "synthese": adaptateur_gemini.executer_synthese_avec_repli,
         }
     uvicorn.run(app, host=hote_ecoute, port=port, proxy_headers=False)
 

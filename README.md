@@ -430,3 +430,77 @@ DocAgent-Public/
 ├── pyproject.toml          # Métadonnées du paquet Python et dépendances
 └── README.md               # Documentation d'installation et d'utilisation
 ```
+
+---
+
+## 10. Intégration dans un projet web externe
+
+### Présentation de l'intégration
+
+DocAgent reste une application autonome, déployée et exécutée indépendamment de tout autre projet. Elle peut être intégrée à différents projets web quel que soit leur domaine (édition, gestion documentaire, back-office métier, plateforme collaborative) en consommant directement son **API REST `/v1`**, sans fusionner le code source de DocAgent avec celui de l'application hôte ni dépendre d'un SDK spécifique.
+
+### Architecture d'intégration
+
+- **Application web hôte** : gère son interface utilisateur, ses utilisateurs et sa logique métier.
+- **DocAgent** : assure l'ingestion, la segmentation, la recherche lexicale BM25, l'analyse multi-agents vérifiée, la gestion des propositions, le versionnage et l'export.
+- **Communication** : échanges HTTP/JSON (et `multipart/form-data` pour l'import) entre le backend de l'application hôte et les endpoints `/v1` existants de DocAgent.
+
+### Flux d'intégration
+
+1. L'application hôte transmet un document (`.txt` ou `.md`) à DocAgent.
+2. L'application hôte déclenche l'analyse multi-agents, qui produit des constats, des propositions vérifiées et une synthèse.
+3. L'application hôte récupère l'analyse et les propositions pour les présenter dans son interface.
+4. L'utilisateur examine chaque proposition et enregistre sa décision (`accepter`, `refuser` ou `remettre_en_attente`), puis peut simuler le *diff* et appliquer les propositions acceptées pour créer une nouvelle version.
+5. Les résultats peuvent être exportés via les formats existants (`md`, `txt` ou `json`).
+
+### Référence technique
+
+#### Formats pris en charge
+- **Import** : `.txt` et `.md` (UTF-8).
+- **Export** : `md` (Markdown), `txt` (texte brut) et `json` (rapport structuré incluant document, version, dernière analyse et propositions).
+
+#### Authentification et protection CSRF
+- **Appels serveur à serveur (recommandé pour une application hôte)** : définir `DOCAGENT_API_KEY` côté DocAgent et transmettre l'en-tête HTTP `X-DocAgent-API-Key` sur chaque requête `/v1/*`. Ce mode fonctionne sans cookie de session ni jeton CSRF et isole les ressources sous un propriétaire dédié (`api_key`).
+- **Appels depuis une session navigateur** : les requêtes d'écriture (`POST`, `PUT`, `PATCH`, `DELETE`) exigent l'en-tête CSRF `X-DocAgent-Token` (ainsi que le cookie `docagent_session` en mode public `DOCAGENT_PUBLIC_MODE=true`) et une origine/`Host` autorisés. Aucun jeton ni clé API n'est accepté dans l'URL.
+
+#### Endpoints principaux existants
+
+| Méthode et route | Rôle |
+|---|---|
+| `GET /v1/sante` | Vérifier l'état du service et les modes disponibles |
+| `POST /v1/documents` | Importer un document (`multipart/form-data`, champ `fichier`) |
+| `POST /v1/documents/{doc_id}/analyses` | Lancer une analyse (`{"version": 1}`, champ `agents` optionnel) |
+| `GET /v1/analyses/{analyse_id}` | Consulter l'état, les tâches, les constats et la synthèse d'une analyse |
+| `GET /v1/documents/{doc_id}/propositions` | Lister les propositions (filtres optionnels : `etat`, `agent`, `groupe_conflit`, `version`, `limite`, `curseur`) |
+| `POST /v1/propositions/{proposition_id}/decision` | Enregistrer une décision humaine (`accepter`, `refuser`, `remettre_en_attente`) |
+| `POST /v1/documents/{doc_id}/applications` | Simuler (`"simulation": true`) ou appliquer (`"simulation": false`) des propositions acceptées |
+| `GET /v1/documents/{doc_id}/versions/{version}/export?format=md\|txt\|json` | Exporter une version ou son rapport structuré |
+| `POST /v1/documents/{doc_id}/recherche` | Rechercher des passages via l'index BM25 d'une version analysée |
+
+#### Exemple HTTP minimal (backend hôte avec `DOCAGENT_API_KEY`)
+
+```bash
+# 1. Importer un document Markdown
+curl -X POST http://127.0.0.1:8000/v1/documents \
+  -H "X-DocAgent-API-Key: $DOCAGENT_API_KEY" \
+  -F "fichier=@note.md;type=text/markdown"
+
+# 2. Lancer l'analyse sur la version 1 (remplacer <doc_id> par l'identifiant retourne)
+curl -X POST http://127.0.0.1:8000/v1/documents/<doc_id>/analyses \
+  -H "X-DocAgent-API-Key: $DOCAGENT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"version": 1}'
+
+# 3. Recuperer les propositions et enregistrer une decision humaine
+curl http://127.0.0.1:8000/v1/documents/<doc_id>/propositions \
+  -H "X-DocAgent-API-Key: $DOCAGENT_API_KEY"
+
+curl -X POST http://127.0.0.1:8000/v1/propositions/<proposition_id>/decision \
+  -H "X-DocAgent-API-Key: $DOCAGENT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"decision": "accepter"}'
+
+# 4. Exporter le rapport structure JSON de la version 1
+curl "http://127.0.0.1:8000/v1/documents/<doc_id>/versions/1/export?format=json" \
+  -H "X-DocAgent-API-Key: $DOCAGENT_API_KEY"
+```

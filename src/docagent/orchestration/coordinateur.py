@@ -11,9 +11,13 @@ from typing import Any
 import uuid
 
 from docagent.agents.heuristiques import (
+    ContexteVerifieSynthese,
+    ResultatSynthese,
+    construire_contexte_verifie_synthese,
     executer_agent_coherence,
     executer_agent_editeur,
     executer_agent_structurer,
+    executer_agent_synthese,
     executer_agent_verificateur,
 )
 from docagent.ingestion.lecteur import ingerer_document
@@ -41,7 +45,7 @@ from docagent.segmentation.segmenteur import segmenter_version
 from docagent.stockage.memoire import ControleAnnulationAnalyse, DepotMemoire
 
 AGENTS_DISPONIBLES: frozenset[str] = frozenset(
-    {"structurer", "editeur", "coherence", "verificateur"}
+    {"structurer", "editeur", "coherence", "verificateur", "synthese"}
 )
 _JOURNAL_ORCHESTRATION: logging.Logger = creer_journal("docagent.orchestration")[0]
 
@@ -119,40 +123,95 @@ def _actualiser_groupes_conflit_version(
     depot.groupes_conflit[doc_id] = groupes_autres_versions + nouveaux_groupes
 
 
-def _construire_synthese_heuristique(
+def _executer_noeud_synthese(
+    fonction: Callable[..., Any],
     document: Document | None,
     version_obj: Version | None,
     segments: list[Segment],
-    constats: list[Constat],
-    propositions_emises: int,
-) -> str:
-    """Produit une synthese extractive deterministe sans LLM a partir du document."""
-    titre = document.titre if (document and document.titre) else "Document sans titre"
-    sections = [
-        noeud.titre for noeud in (version_obj.hierarchie if version_obj else [])
-    ]
-    parties: list[str] = [
-        f"Synthese extractive (mode heuristique) — {titre} ({len(segments)} segment(s))."
-    ]
-    if sections:
-        apercu_plan = ", ".join(sections[:6])
-        if len(sections) > 6:
-            apercu_plan += ", ..."
-        parties.append(f"Structure identifiee : {apercu_plan}.")
-    extraits_cles: list[str] = []
-    for seg in segments[:3]:
-        premiere_ligne = " ".join(seg.texte.strip().split())
-        if not premiere_ligne:
-            continue
-        if len(premiere_ligne) > 160:
-            premiere_ligne = premiere_ligne[:157].rstrip() + "..."
-        extraits_cles.append(premiere_ligne)
-    if extraits_cles:
-        parties.append("Apercu du contenu : " + " ".join(extraits_cles))
-    parties.append(
-        f"Bilan d'analyse : {len(constats)} constat(s) et {propositions_emises} proposition(s) emise(s)."
+    contexte_verifie: ContexteVerifieSynthese,
+    annulation: threading.Event,
+    index_bm25: IndexBM25 | None = None,
+) -> ResultatSynthese:
+    """Execute l'agent synthese sur le seul contexte verifie avec repli fournisseur."""
+    try:
+        parametres = inspect.signature(fonction).parameters
+        premier_param = next(iter(parametres), "")
+    except (TypeError, ValueError):
+        parametres = {}
+        premier_param = ""
+
+    utiliser_signature_dag = (
+        fonction is executer_agent_synthese
+        or premier_param == "document"
+        or "document" in parametres
     )
-    return "\n".join(parties)
+    try:
+        if utiliser_signature_dag:
+            brut = _appeler_agent_sync(
+                fonction,
+                document,
+                version_obj,
+                segments,
+                contexte_verifie,
+                annulation=annulation,
+                index_bm25=index_bm25,
+            )
+        else:
+            brut = _appeler_agent_sync(
+                fonction,
+                segments,
+                list(contexte_verifie.constats_verifies),
+                annulation=annulation,
+                index_bm25=index_bm25,
+                contexte_verifie=contexte_verifie,
+            )
+    except Exception as exc:
+        if type(exc).__name__ == "ErreurFournisseurGemini" and hasattr(exc, "code"):
+            _JOURNAL_ORCHESTRATION.warning(
+                "Repli synthese vers heuristique (code=%s)",
+                getattr(exc, "code", "FOURNISSEUR_INDISPONIBLE"),
+            )
+            repli = executer_agent_synthese(
+                document,
+                version_obj,
+                segments,
+                contexte_verifie,
+                annulation=annulation,
+                index_bm25=index_bm25,
+            )
+            return ResultatSynthese(
+                synthese=repli.synthese,
+                mode_traitement="heuristique",
+                preuves_utilisees=repli.preuves_utilisees,
+                code_degradation=str(getattr(exc, "code")),
+            )
+        raise
+
+    if isinstance(brut, ResultatSynthese):
+        return brut
+    if isinstance(brut, str) and brut.strip():
+        est_gemini = (
+            getattr(fonction, "__self__", None).__class__.__name__ == "AdaptateurGemini"
+        )
+        return ResultatSynthese(
+            synthese=brut.strip(),
+            mode_traitement="complet" if est_gemini else "heuristique",
+            preuves_utilisees=contexte_verifie.preuves_verifiees,
+        )
+    repli_vide = executer_agent_synthese(
+        document,
+        version_obj,
+        segments,
+        contexte_verifie,
+        annulation=annulation,
+        index_bm25=index_bm25,
+    )
+    return ResultatSynthese(
+        synthese=repli_vide.synthese,
+        mode_traitement="heuristique",
+        preuves_utilisees=repli_vide.preuves_utilisees,
+        code_degradation="SYNTHESE_VIDE_REPLI_HEURISTIQUE",
+    )
 
 
 def importer_document(
@@ -238,6 +297,8 @@ async def lancer_analyse(
 
         segments = list(depot.segments[(doc_id, requete.version)])
         segments_par_id = {s.segment_id: s for s in segments}
+        document_cible = depot.documents.get(doc_id)
+        version_cible = depot.versions.get(doc_id, {}).get(requete.version)
         analyse_id: str = f"ana_{uuid.uuid4().hex[:10]}"
         analyse = Analyse(
             analyse_id=analyse_id,
@@ -262,17 +323,19 @@ async def lancer_analyse(
         "editeur": executer_agent_editeur,
         "coherence": executer_agent_coherence,
         "verificateur": executer_agent_verificateur,
+        "synthese": executer_agent_synthese,
     }
     if executeurs_personnalises:
         registre.update(executeurs_personnalises)
 
-    # Graphe de dependances avec partage unique de l'index BM25 (DEC-102, P1)
+    # Graphe de dependances avec partage unique BM25 et synthese aval du verificateur (DEC-102, P1, P2)
     graphe: dict[str, set[str]] = {
         "indexation": set(),
         "structurer": {"indexation"},
         "editeur": {"indexation"},
         "coherence": {"indexation"},
         "verificateur": {"structurer", "editeur", "coherence"},
+        "synthese": {"indexation", "verificateur"},
     }
     tri = TopologicalSorter(graphe)
     tri.prepare()
@@ -280,6 +343,9 @@ async def lancer_analyse(
     propositions_collectees: list[Proposition] = []
     constats_collectes: list[Constat] = []
     rapport_verif: dict[str, Any] = {}
+    verif_resultat_exploitable: bool = False
+    contexte_verifie_synthese: ContexteVerifieSynthese | None = None
+    synthese_resultat: ResultatSynthese | None = None
     erreurs_partielles: bool = False
     annulation_effective: bool = False
     index_bm25: IndexBM25 | None = None
@@ -339,16 +405,30 @@ async def lancer_analyse(
                     annulation=ev_thread,
                 )
             )
+        if nom == "verificateur":
+            return asyncio.create_task(
+                asyncio.to_thread(
+                    _appeler_agent_sync,
+                    registre["verificateur"],
+                    propositions_collectees,
+                    segments_par_id,
+                    configuration,
+                    annulation=ev_thread,
+                    constats=constats_collectes,
+                    rapport_verification=rapport_verif,
+                )
+            )
+        assert contexte_verifie_synthese is not None
         return asyncio.create_task(
             asyncio.to_thread(
-                _appeler_agent_sync,
-                registre["verificateur"],
-                propositions_collectees,
-                segments_par_id,
-                configuration,
-                annulation=ev_thread,
-                constats=constats_collectes,
-                rapport_verification=rapport_verif,
+                _executer_noeud_synthese,
+                registre["synthese"],
+                document_cible,
+                version_cible,
+                segments,
+                contexte_verifie_synthese,
+                ev_thread,
+                index_bm25,
             )
         )
 
@@ -370,7 +450,7 @@ async def lancer_analyse(
 
     def _integrer_resultat_noeud(nom: str, resultat: Any) -> None:
         """Enregistre le resultat type d'un noeud termine sans erreur."""
-        nonlocal index_bm25
+        nonlocal index_bm25, verif_resultat_exploitable, contexte_verifie_synthese, synthese_resultat
         mode_tache: str = "heuristique"
         erreur_tache: dict[str, Any] | None = None
         if nom == "indexation":
@@ -403,7 +483,31 @@ async def lancer_analyse(
                 propositions_collectees.extend(props)
                 constats_collectes.extend(csts)
         elif nom == "verificateur":
+            verif_resultat_exploitable = isinstance(resultat, list)
+            if verif_resultat_exploitable:
+                contexte_verifie_synthese = construire_contexte_verifie_synthese(
+                    propositions_collectees,
+                    constats_collectes,
+                    segments_par_id,
+                    rapport_verif,
+                )
             erreur_tache = _construire_trace_verif_constats()
+        elif nom == "synthese":
+            if isinstance(resultat, ResultatSynthese):
+                synthese_resultat = resultat
+                mode_tache = resultat.mode_traitement
+                if resultat.code_degradation is not None:
+                    message_degrad = (
+                        "L'executeur de synthese a retourne une sortie vide ou nulle; "
+                        "le mode heuristique a pris le relais."
+                        if resultat.code_degradation == "SYNTHESE_VIDE_REPLI_HEURISTIQUE"
+                        else "Le fournisseur n'a pas produit de synthese exploitable; "
+                        "le mode heuristique a pris le relais."
+                    )
+                    erreur_tache = {
+                        "code": resultat.code_degradation,
+                        "message": message_degrad,
+                    }
         analyse.taches.append(
             TacheAnalyse(
                 nom=nom,
@@ -475,6 +579,19 @@ async def lancer_analyse(
                         "coherence",
                         "DEPENDANCE_ECHOUEE",
                         "L'index de recherche requis n'a pas pu etre construit.",
+                    )
+                elif nom == "synthese" and not (
+                    verif_resultat_exploitable
+                    and contexte_verifie_synthese is not None
+                    and any(
+                        t.nom == "verificateur" and t.etat == "terminee"
+                        for t in analyse.taches
+                    )
+                ):
+                    _enregistrer_echec_noeud(
+                        "synthese",
+                        "DEPENDANCE_ECHOUEE",
+                        "La synthese requiert un resultat valide du verificateur.",
                     )
                 else:
                     taches_vague[nom] = _lancer_travail_noeud(nom)
@@ -630,40 +747,10 @@ async def lancer_analyse(
                 return analyse
 
         analyse.constats = constats_collectes
-        document_cible = depot.documents.get(doc_id)
-        version_cible = depot.versions.get(doc_id, {}).get(requete.version)
-        synthese_generee: str | None = None
-        if (
-            "synthese" in registre
-            and not controle.evenement_async.is_set()
-            and (echeance - time.monotonic()) > 0.5
-        ):
-            try:
-                synthese_brute = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        _appeler_agent_sync,
-                        registre["synthese"],
-                        segments,
-                        constats_collectes,
-                        annulation=controle.evenement_thread,
-                        index_bm25=index_bm25,
-                    ),
-                    timeout=max(0.5, echeance - time.monotonic()),
-                )
-                if isinstance(synthese_brute, str) and synthese_brute.strip():
-                    synthese_generee = synthese_brute.strip()
-            except Exception as exc_syn:
-                _JOURNAL_ORCHESTRATION.warning(
-                    "Repli synthese vers heuristique (analyse=%s, type=%s)",
-                    analyse_id,
-                    type(exc_syn).__name__,
-                )
-        analyse.synthese = synthese_generee or _construire_synthese_heuristique(
-            document_cible,
-            version_cible,
-            segments,
-            constats_collectes,
-            analyse.propositions_emises,
+        analyse.synthese = (
+            synthese_resultat.synthese
+            if synthese_resultat is not None and synthese_resultat.synthese
+            else None
         )
         analyse.mode_traitement = (
             "complet"

@@ -1,4 +1,4 @@
-"""Agents heuristiques deterministes (Structurer, Editeur, Coherence, Verificateur)."""
+"""Agents heuristiques deterministes (Structurer, Editeur, Coherence, Verificateur, Synthese)."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -6,7 +6,7 @@ import logging
 import math
 import re
 import threading
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from docagent.metriques.similarite import calculer_ratio_edition
@@ -15,12 +15,14 @@ from docagent.noyau.journalisation import creer_journal
 from docagent.noyau.schemas import (
     Constat,
     DetailStructurel,
+    Document,
     ElementRecherche,
     EntreeHistorique,
     PositionExtrait,
     Preuve,
     Proposition,
     Segment,
+    Version,
     horodatage_utc,
 )
 from docagent.recherche.bm25 import IndexBM25
@@ -96,6 +98,28 @@ class DetectionMontant:
     segment: Segment
     debut: int
     fin: int
+
+
+@dataclass(frozen=True)
+class ContexteVerifieSynthese:
+    """Sortie structuree et validee transmise du verificateur a l'agent synthese."""
+
+    propositions_verifiees: tuple[Proposition, ...]
+    constats_verifies: tuple[Constat, ...]
+    propositions_ecartees: int = 0
+    constats_ecartes: tuple[dict[str, str], ...] = ()
+    constats_avertis: tuple[str, ...] = ()
+    preuves_verifiees: tuple[Preuve, ...] = ()
+
+
+@dataclass(frozen=True)
+class ResultatSynthese:
+    """Sortie interne structuree de l'agent synthese avec tracabilite des preuves."""
+
+    synthese: str
+    mode_traitement: Literal["complet", "heuristique"] = "heuristique"
+    preuves_utilisees: tuple[Preuve, ...] = ()
+    code_degradation: str | None = None
 
 
 def normaliser_valeur_numerique(
@@ -811,3 +835,156 @@ def executer_agent_verificateur(
             rapport_verification["constats_avertis"] = constats_avertis
 
     return propositions
+
+
+def construire_contexte_verifie_synthese(
+    propositions: list[Proposition],
+    constats: list[Constat],
+    segments_par_id: dict[str, Segment],
+    rapport_verification: dict[str, Any] | None = None,
+) -> ContexteVerifieSynthese:
+    """Filtre et valide strictement les resultats amont avant transmission a la synthese."""
+    props_verifiees: list[Proposition] = []
+    for prop in propositions:
+        if prop.etat == "ecartee_par_verification":
+            continue
+        if not prop.preuves or any(
+            not _preuve_est_valide(pr, segments_par_id) for pr in prop.preuves
+        ):
+            continue
+        props_verifiees.append(prop)
+
+    constats_verifies: list[Constat] = []
+    for cst in constats:
+        if not cst.preuves or any(
+            not _preuve_est_valide(pr, segments_par_id) for pr in cst.preuves
+        ):
+            continue
+        constats_verifies.append(cst)
+
+    preuves_verifiees: list[Preuve] = []
+    cles_vues: set[tuple[str, str]] = set()
+    for pr in [
+        *[p_pr for prop in props_verifiees for p_pr in prop.preuves],
+        *[c_pr for cst in constats_verifies for c_pr in cst.preuves],
+    ]:
+        cle = (pr.segment_id, pr.extrait)
+        if cle not in cles_vues:
+            cles_vues.add(cle)
+            preuves_verifiees.append(pr)
+
+    rapport = rapport_verification or {}
+    constats_ecartes = tuple(
+        dict(item)
+        for item in (rapport.get("constats_ecartes") or [])
+        if isinstance(item, dict)
+    )
+    constats_avertis = tuple(
+        str(cid) for cid in (rapport.get("constats_avertis") or [])
+    )
+    return ContexteVerifieSynthese(
+        propositions_verifiees=tuple(props_verifiees),
+        constats_verifies=tuple(constats_verifies),
+        propositions_ecartees=len(propositions) - len(props_verifiees),
+        constats_ecartes=constats_ecartes,
+        constats_avertis=constats_avertis,
+        preuves_verifiees=tuple(preuves_verifiees),
+    )
+
+
+def executer_agent_synthese(
+    document: Document | None,
+    version_obj: Version | None,
+    segments: list[Segment],
+    contexte_verifie: ContexteVerifieSynthese,
+    annulation: threading.Event | None = None,
+    index_bm25: IndexBM25 | None = None,
+) -> ResultatSynthese:
+    """Produit une synthese extractive deterministe a partir des seuls resultats verifies."""
+    if annulation is not None and annulation.is_set():
+        return ResultatSynthese(synthese="", mode_traitement="heuristique")
+
+    titre = document.titre if (document and document.titre) else "Document sans titre"
+    sections = [
+        noeud.titre for noeud in (version_obj.hierarchie if version_obj else [])
+    ]
+    parties: list[str] = [
+        f"Synthese extractive (mode heuristique) — {titre} ({len(segments)} segment(s))."
+    ]
+    if sections:
+        apercu_plan = ", ".join(sections[:6])
+        if len(sections) > 6:
+            apercu_plan += ", ..."
+        parties.append(f"Structure identifiee : {apercu_plan}.")
+
+    segments_selectionnes: list[Segment] = []
+    rangs_bm25: dict[str, ElementRecherche] = {}
+    if index_bm25 is not None and segments:
+        segments_par_id = {s.segment_id: s for s in segments}
+        requetes = [
+            "objectif conclusion resume budget date resultat decision projet",
+            *[c.description for c in contexte_verifie.constats_verifies[:3]],
+        ]
+        for req in requetes:
+            if annulation is not None and annulation.is_set():
+                return ResultatSynthese(synthese="", mode_traitement="heuristique")
+            if not req.strip():
+                continue
+            for el in index_bm25.rechercher(req, k=5):
+                if el.segment_id not in rangs_bm25:
+                    rangs_bm25[el.segment_id] = el
+                seg_cible = segments_par_id.get(el.segment_id)
+                if seg_cible is not None and seg_cible not in segments_selectionnes:
+                    segments_selectionnes.append(seg_cible)
+                if len(segments_selectionnes) >= 3:
+                    break
+            if len(segments_selectionnes) >= 3:
+                break
+
+    for seg in segments:
+        if len(segments_selectionnes) >= 3:
+            break
+        if seg not in segments_selectionnes:
+            segments_selectionnes.append(seg)
+
+    extraits_cles: list[str] = []
+    preuves_utilisees: list[Preuve] = list(contexte_verifie.preuves_verifiees)
+    cles_preuves: set[tuple[str, str]] = {
+        (pr.segment_id, pr.extrait) for pr in preuves_utilisees
+    }
+    for seg in segments_selectionnes:
+        premiere_ligne = " ".join(seg.texte.strip().split())
+        if not premiere_ligne:
+            continue
+        if len(premiere_ligne) > 160:
+            premiere_ligne = premiere_ligne[:157].rstrip() + "..."
+        extraits_cles.append(premiere_ligne)
+        pr_seg = _construire_preuve_segment(
+            seg, 0, min(len(seg.texte), 180), rangs_bm25
+        )
+        cle_pr = (pr_seg.segment_id, pr_seg.extrait)
+        if cle_pr not in cles_preuves:
+            cles_preuves.add(cle_pr)
+            preuves_utilisees.append(pr_seg)
+    if extraits_cles:
+        parties.append("Apercu du contenu : " + " ".join(extraits_cles))
+
+    nb_constats = len(contexte_verifie.constats_verifies)
+    nb_props = len(contexte_verifie.propositions_verifiees)
+    nb_preuves = len(contexte_verifie.preuves_verifiees)
+    bilan = (
+        f"Bilan verifie : {nb_constats} constat(s) et {nb_props} proposition(s) "
+        f"appuyes sur {nb_preuves} preuve(s) verifiee(s)."
+    )
+    if contexte_verifie.propositions_ecartees or contexte_verifie.constats_ecartes:
+        bilan += (
+            f" Elements ecartes par le verificateur : "
+            f"{contexte_verifie.propositions_ecartees} proposition(s), "
+            f"{len(contexte_verifie.constats_ecartes)} constat(s)."
+        )
+    parties.append(bilan)
+    return ResultatSynthese(
+        synthese="\n".join(parties),
+        mode_traitement="heuristique",
+        preuves_utilisees=tuple(preuves_utilisees),
+    )
