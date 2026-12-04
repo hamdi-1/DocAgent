@@ -11,7 +11,11 @@ from fastapi.testclient import TestClient
 import pytest
 
 from docagent.api.application import creer_application
-from docagent.api.securite import ContexteSecuriteLocale, NOM_ENTETE_JETON
+from docagent.api.securite import (
+    ContexteSecuriteLocale,
+    NOM_ENTETE_CLE_API,
+    NOM_ENTETE_JETON,
+)
 from docagent.noyau.configuration import charger_configuration
 from docagent.noyau.schemas import (
     PositionExtrait,
@@ -941,6 +945,224 @@ def test_lancer_serveur_demarre_et_ferme_proprement_adaptateur_gemini(
         assert reponse.status_code == 200
         assert "complet" in reponse.json()["modes_disponibles"]
     assert appels_fermeture == [True]
+
+
+def test_api_key_backend_a_backend_mode_public_et_isolation_session(
+    tmp_path: Path,
+) -> None:
+    """Verifie l'acces /v1 par API Key, les rejets, l'isolation et la compatibilite session+CSRF."""
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotSQLite(tmp_path / "docagent.sqlite3")
+    fausse_cle_api = "docagent-test-api-key-0123456789"
+    contexte = ContexteSecuriteLocale(
+        hote="0.0.0.0",
+        port=443,
+        origine_client="https://docagent.example",
+        hotes_autorises_supplementaires=["docagent.example"],
+        mode_public=True,
+        origines_autorisees=["https://docagent.example"],
+        cookie_securise=True,
+        cle_api=fausse_cle_api,
+    )
+    app = creer_application(configuration, depot, contexte)
+    client_backend = TestClient(app, base_url="https://docagent.example")
+    entetes_api = {NOM_ENTETE_CLE_API: fausse_cle_api}
+
+    # Sans cle ni session -> 401
+    assert client_backend.get("/v1/documents").status_code == 401
+    assert (
+        client_backend.post(
+            "/v1/documents",
+            files={"fichier": ("note.md", b"# Note\n\nTexte.\n", "text/markdown")},
+        ).status_code
+        == 401
+    )
+
+    # Cle invalide ou vide -> 401
+    assert (
+        client_backend.get(
+            "/v1/documents", headers={NOM_ENTETE_CLE_API: "mauvaise-cle"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client_backend.get(
+            "/v1/documents", headers={NOM_ENTETE_CLE_API: ""}
+        ).status_code
+        == 401
+    )
+
+    # Transmission en URL interdite -> 403
+    assert (
+        client_backend.get(f"/v1/sante?api_key={fausse_cle_api}").status_code == 403
+    )
+    assert (
+        client_backend.get(f"/v1/sante?param={fausse_cle_api}").status_code == 403
+    )
+
+    # Acces backend valide sans cookie ni CSRF
+    rep_import = client_backend.post(
+        "/v1/documents",
+        files={"fichier": ("ext.md", b"# Externe\n\nContenu backend.\n", "text/markdown")},
+        headers=entetes_api,
+    )
+    assert rep_import.status_code == 201
+    doc_api_id = rep_import.json()["doc_id"]
+    assert client_backend.get(f"/v1/documents/{doc_api_id}", headers=entetes_api).status_code == 200
+    assert (
+        client_backend.post(
+            f"/v1/documents/{doc_api_id}/analyses",
+            json={"version": 1},
+            headers=entetes_api,
+        ).status_code
+        == 202
+    )
+
+    # Compatibilite session navigateur + CSRF et absence de fuite de la cle API
+    client_web = TestClient(app, base_url="https://docagent.example")
+    page = client_web.get("/")
+    assert page.status_code == 200
+    assert fausse_cle_api not in page.text
+    assert fausse_cle_api not in client_web.get("/v1/sante").text
+    jeton_csrf = json.loads(
+        re.search(r'const JETON_SESSION = ("(?:\\.|[^"\\])*")', page.text).group(1)  # type: ignore[union-attr]
+    )
+    rep_web = client_web.post(
+        "/v1/documents",
+        files={"fichier": ("web.md", b"# Web\n\nContenu navigateur.\n", "text/markdown")},
+        headers={NOM_ENTETE_JETON: jeton_csrf},
+    )
+    assert rep_web.status_code == 201
+    doc_web_id = rep_web.json()["doc_id"]
+
+    # Isolation mutuelle : session web <-> backend API Key
+    assert client_web.get(f"/v1/documents/{doc_api_id}").status_code == 404
+    assert client_backend.get(f"/v1/documents/{doc_web_id}", headers=entetes_api).status_code == 404
+
+    # Non-contournement mutuel entre les deux modes
+    assert (
+        client_web.post(
+            "/v1/documents",
+            files={"fichier": ("x.md", b"# X\n", "text/markdown")},
+            headers={NOM_ENTETE_JETON: fausse_cle_api},
+        ).status_code
+        == 401
+    )
+    assert (
+        client_web.get(
+            f"/v1/documents/{doc_web_id}",
+            headers={NOM_ENTETE_CLE_API: "mauvaise-cle"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client_backend.get(
+            "/v1/documents",
+            headers={NOM_ENTETE_CLE_API: jeton_csrf},
+        ).status_code
+        == 401
+    )
+
+    # La cle API est masquee par le filtre de journalisation
+    import logging
+
+    record = logging.LogRecord(
+        "docagent.api",
+        logging.INFO,
+        __file__,
+        1,
+        f"test {fausse_cle_api}",
+        (),
+        None,
+    )
+    app.state.filtre_secrets.filter(record)
+    assert fausse_cle_api not in str(record.msg)
+
+    # Suppression via API Key
+    assert (
+        client_backend.delete(f"/v1/documents/{doc_api_id}", headers=entetes_api).status_code
+        == 204
+    )
+
+
+def test_api_key_desactivee_par_defaut_et_mode_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sans DOCAGENT_API_KEY, le comportement reste inchange ; en mode local, la cle active fonctionne."""
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotSQLite(tmp_path / "docagent.sqlite3")
+
+    # 1. Mode public sans cle configuree : X-DocAgent-API-Key n'autorise rien
+    ctx_sans_cle = ContexteSecuriteLocale(
+        hote="0.0.0.0",
+        port=443,
+        origine_client="https://docagent.example",
+        hotes_autorises_supplementaires=["docagent.example"],
+        mode_public=True,
+        origines_autorisees=["https://docagent.example"],
+        cookie_securise=True,
+    )
+    client_public = TestClient(
+        creer_application(configuration, depot, ctx_sans_cle),
+        base_url="https://docagent.example",
+    )
+    assert (
+        client_public.get(
+            "/v1/documents", headers={NOM_ENTETE_CLE_API: "cle-quelconque"}
+        ).status_code
+        == 401
+    )
+
+    # 2. Mode local avec cle configuree : backend-to-backend fonctionne sans X-DocAgent-Token
+    fausse_cle = "local-test-api-key-987654"
+    ctx_local = ContexteSecuriteLocale(cle_api=fausse_cle)
+    client_local = TestClient(
+        creer_application(configuration, contexte_securite=ctx_local),
+        base_url="http://127.0.0.1:8000",
+    )
+    rep_ok = client_local.post(
+        "/v1/documents",
+        files={"fichier": ("loc.md", b"# Local\n\nTexte.\n", "text/markdown")},
+        headers={NOM_ENTETE_CLE_API: fausse_cle},
+    )
+    assert rep_ok.status_code == 201
+    assert (
+        client_local.get(
+            "/v1/documents", headers={NOM_ENTETE_CLE_API: "cle-invalide"}
+        ).status_code
+        == 401
+    )
+    # Le mode local historique par X-DocAgent-Token reste intact
+    assert (
+        client_local.post(
+            "/v1/documents",
+            files={"fichier": ("tok.md", b"# Local\n\nTexte.\n", "text/markdown")},
+            headers={NOM_ENTETE_JETON: ctx_local.jeton_session},
+        ).status_code
+        == 201
+    )
+    assert (
+        client_local.post(
+            "/v1/documents",
+            files={"fichier": ("non.md", b"# Non\n", "text/markdown")},
+        ).status_code
+        == 403
+    )
+
+    # 3. serveur.lancer_serveur lit DOCAGENT_API_KEY depuis l'environnement
+    from docagent import serveur
+
+    app_capturee: list[Any] = []
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("DOCAGENT_CONFIG_DIR", str(RACINE / "config"))
+    monkeypatch.setenv("DOCAGENT_DB_PATH", str(tmp_path / "srv.sqlite3"))
+    monkeypatch.setenv("DOCAGENT_PUBLIC_MODE", "false")
+    monkeypatch.setenv("DOCAGENT_API_KEY", fausse_cle)
+    monkeypatch.setenv("PORT", "8000")
+    monkeypatch.setattr(serveur.uvicorn, "run", lambda app, **_kw: app_capturee.append(app))
+    serveur.lancer_serveur()
+    assert app_capturee[0].state.securite.cle_api == fausse_cle
 
 
 

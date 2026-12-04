@@ -61,6 +61,7 @@ def lancer_serveur() -> None:
                 "DOCAGENT_DB_PATH doit etre situe dans le volume persistant Railway."
             )
     depot = DepotSQLite(chemin_base)
+    cle_api: str | None = os.environ.get("DOCAGENT_API_KEY", "").strip() or None
     if mode_public:
         if not origines_publiques:
             raise RuntimeError(
@@ -74,10 +75,16 @@ def lancer_serveur() -> None:
             hotes_autorises_supplementaires=hotes_publics,
             mode_public=True,
             cookie_securise=True,
+            cle_api=cle_api,
         )
         hote_ecoute = "0.0.0.0"
     else:
-        ctx = ContexteSecuriteLocale(hote="127.0.0.1", port=port, origine_client=origine)
+        ctx = ContexteSecuriteLocale(
+            hote="127.0.0.1",
+            port=port,
+            origine_client=origine,
+            cle_api=cle_api,
+        )
         hote_ecoute = "127.0.0.1"
     app = creer_application(
         config,

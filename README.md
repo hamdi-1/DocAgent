@@ -165,6 +165,44 @@ DocAgent fonctionne intégralement **sans clé Gemini** :
 - Si `GEMINI_API_KEY` est définie mais que l'API Gemini devient indisponible (erreur réseau, erreur `503`, quota dépassé `429`, délai dépassé ou sortie invalide), chaque agent bascule automatiquement sur son implémentation heuristique déterministe (Structurer, Éditeur, Cohérence, Vérificateur).
 - En mode heuristique, toutes les fonctions de base restent opérationnelles (import, segmentation, recherche BM25, détection d'incohérences de dates/montants, répétitions, propositions structurelles consultatives, validation humaine, diff, versionnage et export). Seule la génération avancée par LLM (dont la synthèse Gemini) est désactivée.
 
+### Intégration externe Backend-to-Backend (API Key optionnelle)
+
+Pour appeler les endpoints `/v1` depuis le backend d'une application web externe sans cookie de session navigateur ni jeton CSRF, vous pouvez définir la variable d'environnement optionnelle `DOCAGENT_API_KEY` :
+
+- **Désactivée par défaut** : si `DOCAGENT_API_KEY` est absente ou vide, l'authentification par clé API est désactivée et le comportement existant (session + CSRF en mode public, jeton local en mode local) reste strictement inchangé.
+- **Authentification** : lorsque `DOCAGENT_API_KEY` est configurée, le backend hôte transmet la clé dans l'en-tête HTTP `X-DocAgent-API-Key` sur les routes `/v1/*`. La clé est comparée en temps constant (`secrets.compare_digest`).
+- **Sécurité et isolation** :
+  - Ne jamais exposer `DOCAGENT_API_KEY` dans le frontend, le HTML, le JavaScript, les URL (paramètres de requête bloqués), les réponses API, les journaux ou le dépôt Git.
+  - Les deux modes d'authentification restent isolés : les documents créés via `X-DocAgent-API-Key` appartiennent à un propriétaire dédié (`api_key`), distinct des sessions navigateur (`usr_*` ou `local`). Une clé invalide sur `/v1/*` est rejetée immédiatement en `401`.
+  - L'authentification par session et CSRF continue de fonctionner normalement pour les utilisateurs de l'interface web.
+
+**Exemple d'appel depuis un backend externe (Python / `httpx`) :**
+
+```python
+import os
+import httpx
+
+DOCAGENT_URL = os.environ["DOCAGENT_URL"]        # ex. https://docagent.example ou http://127.0.0.1:8000
+DOCAGENT_API_KEY = os.environ["DOCAGENT_API_KEY"]
+
+headers = {"X-DocAgent-API-Key": DOCAGENT_API_KEY}
+
+with httpx.Client(base_url=DOCAGENT_URL, headers=headers, timeout=30.0) as client:
+    # 1. Importer un document Markdown
+    import_resp = client.post(
+        "/v1/documents",
+        files={"fichier": ("note.md", b"# Note\n\nContenu a relire.\n", "text/markdown")},
+    )
+    import_resp.raise_for_status()
+    doc_id = import_resp.json()["doc_id"]
+
+    # 2. Lancer l'analyse et lire les documents accessibles au backend
+    analyse_resp = client.post(f"/v1/documents/{doc_id}/analyses", json={"version": 1})
+    analyse_resp.raise_for_status()
+    liste_resp = client.get("/v1/documents")
+    liste_resp.raise_for_status()
+```
+
 ---
 
 ## 5. Construction et lancement

@@ -174,7 +174,10 @@ def creer_application(
     """Construit l'instance FastAPI avec securite locale DEC-116 et routes /v1."""
     depot_actif: DepotMemoire = depot or DepotMemoire()
     ctx_sec: ContexteSecuriteLocale = contexte_securite or ContexteSecuriteLocale()
-    journal, filtre_secrets = creer_journal("docagent.api", [ctx_sec.jeton_session])
+    secrets_connus: list[str] = [ctx_sec.jeton_session]
+    if ctx_sec.cle_api:
+        secrets_connus.append(ctx_sec.cle_api)
+    journal, filtre_secrets = creer_journal("docagent.api", secrets_connus)
 
     @asynccontextmanager
     async def cycle_de_vie(_app: FastAPI) -> AsyncIterator[None]:
@@ -234,7 +237,7 @@ def creer_application(
     async def gerer_erreur_metier(request: Request, exc: ErreurDocAgent) -> JSONResponse:
         """Retourne le format d'erreur uniforme sans secret ni contenu documentaire."""
         req_id: str = uuid.uuid4().hex[:12]
-        message_sur: str = masquer_secrets(exc.message, [ctx_sec.jeton_session])
+        message_sur: str = masquer_secrets(exc.message, secrets_connus)
         journal.warning("Erreur metier %s (%s) req=%s", exc.code, exc.statut_http, req_id)
         return JSONResponse(
             status_code=exc.statut_http,

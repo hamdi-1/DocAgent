@@ -12,8 +12,20 @@ from starlette.responses import JSONResponse, Response
 from docagent.noyau.configuration import ConfigurationPipeline
 
 NOM_ENTETE_JETON: str = "X-DocAgent-Token"
+NOM_ENTETE_CLE_API: str = "X-DocAgent-API-Key"
+PROPRIETAIRE_CLE_API: str = "api_key"
 METHODES_MODIFIANTES: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-CLES_URL_INTERDITES: frozenset[str] = frozenset({"token", "jeton", "x-docagent-token"})
+CLES_URL_INTERDITES: frozenset[str] = frozenset(
+    {
+        "token",
+        "jeton",
+        "x-docagent-token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-docagent-api-key",
+    }
+)
 MOTIF_ORIGINE_LOCALE_127: re.Pattern[str] = re.compile(
     r"^http://127\.0\.0\.1(?::([1-9]\d{0,4}))?$"
 )
@@ -53,6 +65,7 @@ class ContexteSecuriteLocale:
         mode_public: bool = False,
         origines_autorisees: list[str] | None = None,
         cookie_securise: bool = False,
+        cle_api: str | None = None,
     ) -> None:
         """Initialise le mode local historique ou un mode public a origines strictes."""
         if not mode_public and hote != "127.0.0.1":
@@ -79,6 +92,16 @@ class ContexteSecuriteLocale:
         self.origines_autorisees: set[str] = origines
         self.mode_public: bool = mode_public
         self.cookie_securise: bool = cookie_securise
+        cle_api_normalisee: str | None = (
+            cle_api.strip() if cle_api and cle_api.strip() else None
+        )
+        if cle_api_normalisee is not None and (
+            not cle_api_normalisee.isascii() or len(cle_api_normalisee) > 512
+        ):
+            raise ValueError(
+                "La cle API doit etre une chaine ASCII d'au plus 512 caracteres."
+            )
+        self.cle_api: str | None = cle_api_normalisee
         # Coherence stricte 127.0.0.1 : localhost n'est pas autorise par defaut (DEC-116)
         hote_origine: str = origine_effective.removeprefix("http://").lower()
         self.hotes_autorises: set[str] = {
@@ -118,12 +141,23 @@ def _reponse_acces_refuse(
 
 def _jeton_valide(jeton_recu: str, jeton_attendu: str) -> bool:
     """Compare un jeton en temps constant sans planter sur caracteres non ASCII."""
-    if not jeton_recu or len(jeton_recu) > 512 or not jeton_recu.isascii():
+    if (
+        not jeton_recu
+        or not jeton_attendu
+        or len(jeton_recu) > 512
+        or not jeton_recu.isascii()
+        or not jeton_attendu.isascii()
+    ):
         return False
     return secrets.compare_digest(
         jeton_recu.encode("ascii"),
         jeton_attendu.encode("ascii"),
     )
+
+
+def _est_route_api_v1(chemin: str) -> bool:
+    """Indique si le chemin cible un endpoint de l'API /v1."""
+    return chemin == "/v1" or chemin.startswith("/v1/")
 
 
 def _est_route_api(chemin: str) -> bool:
@@ -157,6 +191,70 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
         self._depot: object | None = depot
         self._limites: ConfigurationPipeline | None = limites
 
+    def _verifier_limites_debit(
+        self,
+        request: Request,
+        cle_client: str,
+    ) -> JSONResponse | None:
+        """Applique les quotas par client et globaux sur les ecritures publiques."""
+        if self._depot is None:
+            return None
+        categorie = "general"
+        maximum = (
+            self._limites.limite_ecritures_session_par_minute
+            if self._limites
+            else 90
+        )
+        fenetre = 60
+        categorie_globale: str | None = None
+        maximum_global = 0
+        fenetre_globale = 86400
+        if request.url.path.endswith("/analyses"):
+            categorie = "analyses"
+            maximum = (
+                self._limites.limite_analyses_session_par_jour
+                if self._limites
+                else 10
+            )
+            fenetre = 86400
+            categorie_globale = "analyses_globales"
+            maximum_global = (
+                self._limites.limite_analyses_global_par_jour
+                if self._limites
+                else 100
+            )
+        elif request.url.path == "/v1/documents":
+            categorie = "imports"
+            maximum = (
+                self._limites.limite_imports_session_par_heure
+                if self._limites
+                else 10
+            )
+            fenetre = 3600
+            categorie_globale = "imports_globaux"
+            maximum_global = (
+                self._limites.limite_imports_global_par_jour
+                if self._limites
+                else 100
+            )
+        if not self._depot.limiter_requete(  # type: ignore[attr-defined]
+            cle_client, categorie, fenetre, maximum
+        ):
+            return _reponse_acces_refuse(
+                "Limite de requetes atteinte; reessayez plus tard.",
+                code="LIMITE_DEBIT",
+                statut_http=429,
+            )
+        if categorie_globale and not self._depot.limiter_requete(  # type: ignore[attr-defined]
+            "global-requests", categorie_globale, fenetre_globale, maximum_global
+        ):
+            return _reponse_acces_refuse(
+                "Limite globale du service atteinte; reessayez plus tard.",
+                code="LIMITE_DEBIT",
+                statut_http=429,
+            )
+        return None
+
     async def dispatch(
         self,
         request: Request,
@@ -179,6 +277,8 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
                 jetons_confidentiels.append(session_publique[1])
         else:
             jetons_confidentiels.append(self._ctx.jeton_session)
+        if self._ctx.cle_api:
+            jetons_confidentiels.append(self._ctx.cle_api)
         if any(jeton and jeton in query_brute for jeton in jetons_confidentiels):
             return _reponse_acces_refuse("Transmission du jeton par URL interdite.")
         cles_query = {k.lower() for k in parse_qs(query_brute).keys()}
@@ -218,6 +318,14 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
             return Response(status_code=204, headers=entetes_opt)
 
         chemin: str = request.url.path
+        est_route_v1: bool = _est_route_api_v1(chemin)
+        cle_api_recue: str | None = request.headers.get(NOM_ENTETE_CLE_API)
+        authentifie_par_cle_api: bool = False
+        if est_route_v1 and self._ctx.cle_api is not None and cle_api_recue is not None:
+            if not _jeton_valide(cle_api_recue, self._ctx.cle_api):
+                return _reponse_acces_refuse("Cle API invalide.", statut_http=401)
+            authentifie_par_cle_api = True
+
         est_public_sans_session: bool = (
             chemin == "/v1/sante"
             or (
@@ -228,7 +336,18 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
                 )
             )
         )
-        if self._ctx.mode_public and not est_public_sans_session:
+        if authentifie_par_cle_api:
+            request.state.proprietaire_id = PROPRIETAIRE_CLE_API
+            if (
+                self._ctx.mode_public
+                and request.method in METHODES_MODIFIANTES
+                and self._depot is not None
+                and hasattr(self._depot, "limiter_requete")
+            ):
+                reponse_limite = self._verifier_limites_debit(request, "api-key-client")
+                if reponse_limite is not None:
+                    return reponse_limite
+        elif self._ctx.mode_public and not est_public_sans_session:
             if session_publique is None:
                 return _reponse_acces_refuse("Session absente ou expiree.", statut_http=401)
             proprietaire, jeton_csrf = session_publique
@@ -237,68 +356,21 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
                 jeton_entete = request.headers.get(NOM_ENTETE_JETON, "")
                 if not _jeton_valide(jeton_entete, jeton_csrf):
                     return _reponse_acces_refuse("Jeton de session absent ou invalide.", statut_http=401)
-            if request.method in {"POST", "PUT", "PATCH", "DELETE"} and self._depot is not None:
-                categorie = "general"
-                maximum = (
-                    self._limites.limite_ecritures_session_par_minute
-                    if self._limites
-                    else 90
-                )
-                fenetre = 60
-                categorie_globale: str | None = None
-                maximum_global = 0
-                fenetre_globale = 86400
-                if request.url.path.endswith("/analyses"):
-                    categorie = "analyses"
-                    maximum = (
-                        self._limites.limite_analyses_session_par_jour
-                        if self._limites
-                        else 10
-                    )
-                    fenetre = 86400
-                    categorie_globale = "analyses_globales"
-                    maximum_global = (
-                        self._limites.limite_analyses_global_par_jour
-                        if self._limites
-                        else 100
-                    )
-                elif request.url.path == "/v1/documents":
-                    categorie = "imports"
-                    maximum = (
-                        self._limites.limite_imports_session_par_heure
-                        if self._limites
-                        else 10
-                    )
-                    fenetre = 3600
-                    categorie_globale = "imports_globaux"
-                    maximum_global = (
-                        self._limites.limite_imports_global_par_jour
-                        if self._limites
-                        else 100
-                    )
-                if not self._depot.limiter_requete(  # type: ignore[attr-defined]
-                    jeton_cookie, categorie, fenetre, maximum
-                ):
-                    return _reponse_acces_refuse(
-                        "Limite de requetes atteinte; reessayez plus tard.",
-                        code="LIMITE_DEBIT",
-                        statut_http=429,
-                    )
-                if categorie_globale and not self._depot.limiter_requete(  # type: ignore[attr-defined]
-                    "global-requests", categorie_globale, fenetre_globale, maximum_global
-                ):
-                    return _reponse_acces_refuse(
-                        "Limite globale du service atteinte; reessayez plus tard.",
-                        code="LIMITE_DEBIT",
-                        statut_http=429,
-                    )
+            if request.method in METHODES_MODIFIANTES and self._depot is not None:
+                reponse_limite = self._verifier_limites_debit(request, jeton_cookie)
+                if reponse_limite is not None:
+                    return reponse_limite
         elif self._ctx.mode_public and session_publique is not None:
             request.state.proprietaire_id = session_publique[0]
         else:
             request.state.proprietaire_id = "local"
 
         # 5. Jeton historique requis localement pour les requetes modifiantes.
-        if not self._ctx.mode_public and request.method in METHODES_MODIFIANTES:
+        if (
+            not authentifie_par_cle_api
+            and not self._ctx.mode_public
+            and request.method in METHODES_MODIFIANTES
+        ):
             if origine is None:
                 referer: str | None = request.headers.get("referer")
                 if referer is not None and not (
