@@ -331,7 +331,8 @@ class MiddlewareSecuriteLocale(BaseHTTPMiddleware):
             or (
                 request.method == "GET"
                 and (
-                    _est_ressource_statique_publique(chemin)
+                    chemin == "/__docagent_token"
+                    or _est_ressource_statique_publique(chemin)
                     or not _est_route_api(chemin)
                 )
             )

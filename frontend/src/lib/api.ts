@@ -207,7 +207,7 @@ const rawApiBase = (
 ).trim()
 
 const apiBase = rawApiBase.replace(/\/$/, '')
-const tokenPath = import.meta.env.DEV && !apiBase ? '/__docagent_token' : '/'
+const tokenPath = '/__docagent_token'
 
 export function getApiBaseDisplay(): string {
   if (apiBase) return apiBase

@@ -804,6 +804,11 @@ def creer_application(
         """Sert l'application frontend sur la meme origine que l'API."""
         return await _reponse_interface(request)
 
+    @app.get("/__docagent_token", response_class=HTMLResponse)
+    async def servir_jeton_session(request: Request) -> HTMLResponse:
+        """Initialise la session visiteur et expose le jeton CSRF pour un frontend separe."""
+        return await _reponse_interface(request)
+
     async def _servir_route_frontend(chemin: str, request: Request) -> Response:
         """Sert les routes SPA et les fichiers statiques racine du build frontend."""
         racine_frontend = dossier_frontend.resolve()

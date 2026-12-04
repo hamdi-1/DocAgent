@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from fastapi import FastAPI
 import uvicorn
 
 from docagent.api.application import creer_application
@@ -11,10 +12,28 @@ from docagent.fournisseur.gemini import AdaptateurGemini
 from docagent.stockage.sqlite import DepotSQLite
 
 
-def lancer_serveur() -> None:
-    """Demarre l'API et l'interface locale sur 127.0.0.1."""
+def _dossier_config_par_defaut() -> Path:
+    """Resolve le dossier de configuration YAML depuis l'environnement ou la racine du depot."""
+    if "DOCAGENT_CONFIG_DIR" in os.environ:
+        return Path(os.environ["DOCAGENT_CONFIG_DIR"])
+    candidat_cwd = Path.cwd() / "config"
+    if candidat_cwd.is_dir():
+        return candidat_cwd
+    return Path(__file__).resolve().parents[2] / "config"
+
+
+def construire_application_serveur() -> tuple[FastAPI, str, int]:
+    """Construit l'application FastAPI configuree depuis l'environnement."""
     port: int = int(os.environ.get("PORT", os.environ.get("DOCAGENT_PORT", "8000")))
-    mode_public: bool = os.environ.get("DOCAGENT_PUBLIC_MODE", "false").lower() == "true"
+    est_vercel: bool = os.environ.get("VERCEL", "").strip() == "1"
+    vercel_env: str = os.environ.get("VERCEL_ENV", "").strip().lower()
+    est_vercel_deploye: bool = est_vercel and vercel_env != "development"
+    mode_public_brut: str | None = os.environ.get("DOCAGENT_PUBLIC_MODE")
+    if mode_public_brut is None:
+        mode_public = est_vercel_deploye
+    else:
+        mode_public = mode_public_brut.lower() == "true"
+
     origine: str = os.environ.get("DOCAGENT_ORIGINE_CLIENT", f"http://127.0.0.1:{port}")
     origines_publiques = [
         valeur.strip()
@@ -31,9 +50,28 @@ def lancer_serveur() -> None:
         hotes_publics.append(domaine_railway)
         if not origines_publiques:
             origines_publiques.append(f"https://{domaine_railway}")
-    dossier_config = Path(
-        os.environ.get("DOCAGENT_CONFIG_DIR", str(Path.cwd() / "config"))
-    )
+    if mode_public and est_vercel:
+        for var_domaine in (
+            "VERCEL_PROJECT_PRODUCTION_URL",
+            "VERCEL_BRANCH_URL",
+            "VERCEL_URL",
+        ):
+            domaine_vercel = (
+                os.environ.get(var_domaine, "")
+                .strip()
+                .lower()
+                .removeprefix("https://")
+                .removeprefix("http://")
+                .rstrip("/")
+            )
+            if domaine_vercel:
+                if domaine_vercel not in hotes_publics:
+                    hotes_publics.append(domaine_vercel)
+                origine_vercel = f"https://{domaine_vercel}"
+                if origine_vercel not in origines_publiques:
+                    origines_publiques.append(origine_vercel)
+
+    dossier_config = _dossier_config_par_defaut()
     config = charger_configuration(dossier_config)
     adaptateur_gemini = AdaptateurGemini.depuis_environnement(config)
     gemini_config = config.modeles.fournisseurs.get("gemini")
@@ -43,13 +81,13 @@ def lancer_serveur() -> None:
         ["gemini", "heuristique"] if adaptateur_gemini is not None else ["heuristique"]
     )
     montage_persistant = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
-    chemin_base = Path(
-        os.environ.get(
-            "DOCAGENT_DB_PATH",
-            str(Path(montage_persistant or "data") / "docagent.sqlite3"),
-        )
+    chemin_base_defaut = (
+        "/tmp/docagent.sqlite3"
+        if est_vercel
+        else str(Path(montage_persistant or "data") / "docagent.sqlite3")
     )
-    if mode_public:
+    chemin_base = Path(os.environ.get("DOCAGENT_DB_PATH", chemin_base_defaut))
+    if mode_public and not est_vercel:
         if not montage_persistant:
             raise RuntimeError(
                 "Mode public refuse sans volume Railway persistant (RAILWAY_VOLUME_MOUNT_PATH absent)."
@@ -79,10 +117,17 @@ def lancer_serveur() -> None:
         )
         hote_ecoute = "0.0.0.0"
     else:
+        hotes_locaux = list(hotes_publics)
+        origines_locales: list[str] | None = None
+        if est_vercel and vercel_env == "development":
+            hotes_locaux.extend(["localhost", "localhost:3000", "127.0.0.1:3000"])
+            origines_locales = [origine, "http://localhost:3000", "http://127.0.0.1:3000"]
         ctx = ContexteSecuriteLocale(
             hote="127.0.0.1",
             port=port,
             origine_client=origine,
+            origines_autorisees=origines_locales,
+            hotes_autorises_supplementaires=hotes_locaux or None,
             cle_api=cle_api,
         )
         hote_ecoute = "127.0.0.1"
@@ -101,6 +146,12 @@ def lancer_serveur() -> None:
             "structurer": adaptateur_gemini.executer_structurer_avec_repli,
             "synthese": adaptateur_gemini.executer_synthese_avec_repli,
         }
+    return app, hote_ecoute, port
+
+
+def lancer_serveur() -> None:
+    """Demarre l'API et l'interface locale sur 127.0.0.1."""
+    app, hote_ecoute, port = construire_application_serveur()
     uvicorn.run(app, host=hote_ecoute, port=port, proxy_headers=False)
 
 
