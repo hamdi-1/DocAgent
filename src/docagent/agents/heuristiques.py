@@ -2,16 +2,20 @@
 
 from collections import Counter
 from dataclasses import dataclass
+import logging
 import math
 import re
 import threading
+from typing import Any
 import uuid
 
 from docagent.metriques.similarite import calculer_ratio_edition
 from docagent.noyau.configuration import ConfigurationGlobale
+from docagent.noyau.journalisation import creer_journal
 from docagent.noyau.schemas import (
     Constat,
     DetailStructurel,
+    ElementRecherche,
     EntreeHistorique,
     PositionExtrait,
     Preuve,
@@ -20,6 +24,10 @@ from docagent.noyau.schemas import (
     horodatage_utc,
 )
 from docagent.recherche.bm25 import IndexBM25
+
+_JOURNAL_VERIFICATEUR: logging.Logger = creer_journal(
+    "docagent.agents.verificateur"
+)[0]
 
 MOTIF_REPETITION: re.Pattern[str] = re.compile(
     r"\b([a-zA-Z\u00c0-\u017f]{2,})(?:[ \t\u00a0]+|\r?\n[ \t\u00a0]*)\1\b",
@@ -241,12 +249,41 @@ def _nouvelle_proposition_id() -> str:
     return f"prop_{uuid.uuid4().hex[:10]}"
 
 
+def _construire_preuve_segment(
+    segment: Segment,
+    debut: int,
+    fin: int,
+    rangs_bm25: dict[str, ElementRecherche] | None = None,
+) -> Preuve:
+    """Construit une preuve ancree sur un extrait exact du segment avec score BM25 optionnel."""
+    element = rangs_bm25.get(segment.segment_id) if rangs_bm25 else None
+    return Preuve(
+        segment_id=segment.segment_id,
+        extrait=_extraire_fenetre_preuve(segment.texte, debut, fin),
+        rang_dense=None,
+        rang_lexical=element.rang_lexical if element else None,
+        score_fusion=element.score_fusion if element else 0.0,
+    )
+
+
+def _preuve_est_valide(
+    preuve: Preuve,
+    segments_par_id: dict[str, Segment],
+) -> bool:
+    """Verifie que la preuve cible un segment existant et un extrait exact non vide."""
+    seg = segments_par_id.get(preuve.segment_id)
+    if seg is None or not preuve.extrait or not preuve.extrait.strip():
+        return False
+    return preuve.extrait in seg.texte
+
+
 def executer_agent_structurer(
     doc_id: str,
     version: int,
     segments: list[Segment],
     configuration: ConfigurationGlobale,
     annulation: threading.Event | None = None,
+    index_bm25: IndexBM25 | None = None,
 ) -> list[Proposition]:
     """Propose des ameliorations structurelles consultatives (application reportee)."""
     if annulation is not None and annulation.is_set():
@@ -254,8 +291,19 @@ def executer_agent_structurer(
     propositions: list[Proposition] = []
     maintenant: str = horodatage_utc()
     seuil_longueur: int = max(350, configuration.pipeline.longueur_max_segment_caracteres // 3)
+    rangs_bm25: dict[str, ElementRecherche] = {}
+    if index_bm25 is not None and segments:
+        resultats_struct = index_bm25.rechercher(
+            "introduction conclusion section titre paragraphe plan",
+            k=max(10, len(segments)),
+        )
+        rangs_bm25 = {el.segment_id: el for el in resultats_struct}
 
     if len(segments) >= 3 and all(not s.chemin_section for s in segments):
+        preuves_ajout = [
+            _construire_preuve_segment(s, 0, min(len(s.texte), 180), rangs_bm25)
+            for s in segments[:3]
+        ]
         propositions.append(
             Proposition(
                 proposition_id=_nouvelle_proposition_id(),
@@ -275,7 +323,7 @@ def executer_agent_structurer(
                 categorie="structure",
                 gravite="mineure",
                 portee="structurelle",
-                preuves=[],
+                preuves=preuves_ajout,
                 niveau_confiance="faible",
                 agent_emetteur="structurer",
                 mode_traitement="heuristique",
@@ -315,7 +363,11 @@ def executer_agent_structurer(
                     categorie="structure",
                     gravite="information",
                     portee="structurelle",
-                    preuves=[],
+                    preuves=[
+                        _construire_preuve_segment(
+                            seg, 0, min(len(seg.texte), 180), rangs_bm25
+                        )
+                    ],
                     niveau_confiance="faible",
                     agent_emetteur="structurer",
                     mode_traitement="heuristique",
@@ -340,10 +392,18 @@ def executer_agent_editeur(
     segments: list[Segment],
     configuration: ConfigurationGlobale,
     annulation: threading.Event | None = None,
+    index_bm25: IndexBM25 | None = None,
 ) -> list[Proposition]:
     """Detecte repetitions suspectes et tournures lourdes sans faux positifs courants."""
     propositions: list[Proposition] = []
     maintenant: str = horodatage_utc()
+    rangs_bm25: dict[str, ElementRecherche] = {}
+    if index_bm25 is not None and segments:
+        resultats_edit = index_bm25.rechercher(
+            "aujourd hui but pouvoir repetition formulation",
+            k=max(10, len(segments)),
+        )
+        rangs_bm25 = {el.segment_id: el for el in resultats_edit}
 
     for seg in segments:
         if annulation is not None and annulation.is_set():
@@ -371,7 +431,11 @@ def executer_agent_editeur(
                     categorie="repetition",
                     gravite="mineure",
                     portee="textuelle",
-                    preuves=[],
+                    preuves=[
+                        _construire_preuve_segment(
+                            seg, match.start(), match.end(), rangs_bm25
+                        )
+                    ],
                     niveau_confiance="moyenne",
                     agent_emetteur="editeur",
                     mode_traitement="heuristique",
@@ -414,7 +478,11 @@ def executer_agent_editeur(
                     categorie="style",
                     gravite="mineure",
                     portee="textuelle",
-                    preuves=[],
+                    preuves=[
+                        _construire_preuve_segment(
+                            seg, m_loc.start(), m_loc.end(), rangs_bm25
+                        )
+                    ],
                     niveau_confiance="moyenne",
                     agent_emetteur="editeur",
                     mode_traitement="heuristique",
@@ -605,8 +673,10 @@ def executer_agent_verificateur(
     segments_par_id: dict[str, Segment],
     configuration: ConfigurationGlobale,
     annulation: threading.Event | None = None,
+    constats: list[Constat] | None = None,
+    rapport_verification: dict[str, Any] | None = None,
 ) -> list[Proposition]:
-    """Controle l'ancrage, les preuves, le ratio d'edition et ecarte sans supprimer."""
+    """Controle l'ancrage, l'exactitude des preuves (propositions et constats) et le ratio d'edition."""
     maintenant: str = horodatage_utc()
     categories_ok = set(configuration.regles.categories_autorisees)
 
@@ -625,16 +695,41 @@ def executer_agent_verificateur(
             )
             continue
 
-        # INV-09 : chaque preuve cite un segment existant
-        if any(pr.segment_id not in segments_par_id for pr in prop.preuves):
+        # INV-09 : chaque proposition doit presenter au moins une preuve valide
+        if not prop.preuves:
             prop.etat = "ecartee_par_verification"
+            if "preuve_manquante" not in prop.drapeaux_revue:
+                prop.drapeaux_revue.append("preuve_manquante")
             prop.historique.append(
                 EntreeHistorique(
                     etat="ecartee_par_verification",
-                    motif="ecartee_non_justifiee",
+                    motif="preuve_manquante",
                     horodatage=maintenant,
                     acteur="verificateur",
                 )
+            )
+            _JOURNAL_VERIFICATEUR.warning(
+                "Proposition %s ecartee : aucune preuve fournie.",
+                prop.proposition_id,
+            )
+            continue
+
+        # INV-09 : chaque preuve cite un segment existant ET un extrait exact de ce segment
+        if any(not _preuve_est_valide(pr, segments_par_id) for pr in prop.preuves):
+            prop.etat = "ecartee_par_verification"
+            if "preuve_invalide" not in prop.drapeaux_revue:
+                prop.drapeaux_revue.append("preuve_invalide")
+            prop.historique.append(
+                EntreeHistorique(
+                    etat="ecartee_par_verification",
+                    motif="preuve_invalide",
+                    horodatage=maintenant,
+                    acteur="verificateur",
+                )
+            )
+            _JOURNAL_VERIFICATEUR.warning(
+                "Proposition %s ecartee : preuve invalide (segment ou extrait non verifie).",
+                prop.proposition_id,
             )
             continue
 
@@ -666,4 +761,53 @@ def executer_agent_verificateur(
                     acteur="verificateur",
                 )
             )
+
+    if constats is not None:
+        constats_valides: list[Constat] = []
+        constats_ecartes: list[dict[str, str]] = []
+        constats_avertis: list[str] = []
+        marqueur_avertissement = "[Avertissement verification : preuve(s) invalide(s) ecartee(s)]"
+        for cst in constats:
+            if annulation is not None and annulation.is_set():
+                constats_valides.append(cst)
+                continue
+            if not cst.preuves:
+                constats_ecartes.append(
+                    {"constat_id": cst.constat_id, "motif": "preuve_manquante"}
+                )
+                _JOURNAL_VERIFICATEUR.warning(
+                    "Constat %s ecarte : aucune preuve fournie.",
+                    cst.constat_id,
+                )
+                continue
+            preuves_ok = [
+                pr for pr in cst.preuves if _preuve_est_valide(pr, segments_par_id)
+            ]
+            nb_invalides = len(cst.preuves) - len(preuves_ok)
+            if nb_invalides > 0:
+                if not preuves_ok:
+                    constats_ecartes.append(
+                        {"constat_id": cst.constat_id, "motif": "preuve_invalide"}
+                    )
+                    _JOURNAL_VERIFICATEUR.warning(
+                        "Constat %s ecarte : %d preuve(s) invalide(s).",
+                        cst.constat_id,
+                        nb_invalides,
+                    )
+                    continue
+                cst.preuves = preuves_ok
+                if marqueur_avertissement not in cst.description:
+                    cst.description = f"{cst.description} {marqueur_avertissement}"
+                constats_avertis.append(cst.constat_id)
+                _JOURNAL_VERIFICATEUR.warning(
+                    "Constat %s conserve avec avertissement : %d preuve(s) invalide(s) ecartee(s).",
+                    cst.constat_id,
+                    nb_invalides,
+                )
+            constats_valides.append(cst)
+        constats[:] = constats_valides
+        if rapport_verification is not None:
+            rapport_verification["constats_ecartes"] = constats_ecartes
+            rapport_verification["constats_avertis"] = constats_avertis
+
     return propositions

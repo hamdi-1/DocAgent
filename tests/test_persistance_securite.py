@@ -1165,5 +1165,439 @@ def test_api_key_desactivee_par_defaut_et_mode_local(
     assert app_capturee[0].state.securite.cle_api == fausse_cle
 
 
+def test_p1_verificateur_controle_preuves_exactes_propositions_et_constats() -> None:
+    """Verifie le rejet/signalement explicite des preuves invalides sur propositions et constats."""
+    from docagent.agents.heuristiques import executer_agent_verificateur
+    from docagent.noyau.schemas import Constat, Preuve
+
+    configuration = charger_configuration(RACINE / "config")
+    texte = "Dans le but de livrer en 2026, le budget est de 1500 euros."
+    seg = Segment(
+        segment_id="seg_1",
+        doc_id="doc_p1",
+        version=1,
+        ordre=1,
+        texte=texte,
+        hash_contenu="h1",
+        position_source=PositionSource(debut=0, fin=len(texte), paragraphe=1),
+    )
+    segs_map = {"seg_1": seg}
+
+    def _prop(pid: str, preuves: list[Preuve]) -> Proposition:
+        return Proposition(
+            proposition_id=pid,
+            doc_id="doc_p1",
+            version_base=1,
+            segment_id="seg_1",
+            extrait_original="Dans le but de",
+            position_extrait=PositionExtrait(debut=0, fin=14),
+            texte_propose="Pour",
+            justification="Simplification.",
+            categorie="style",
+            gravite="mineure",
+            portee="textuelle",
+            preuves=preuves,
+            niveau_confiance="moyenne",
+            agent_emetteur="editeur",
+            mode_traitement="heuristique",
+            etat="en_attente",
+            historique=[],
+        )
+
+    p_valide = _prop("p_ok", [Preuve(segment_id="seg_1", extrait="Dans le but de livrer", score_fusion=1.0)])
+    p_seg_inconnu = _prop("p_seg", [Preuve(segment_id="seg_inconnu", extrait="Dans le but de", score_fusion=1.0)])
+    p_extrait_modifie = _prop("p_mod", [Preuve(segment_id="seg_1", extrait="Dans le but de livrer en 2099", score_fusion=1.0)])
+    p_extrait_vide = _prop("p_vide", [Preuve(segment_id="seg_1", extrait="   ", score_fusion=1.0)])
+    p_sans_preuve = _prop("p_none", [])
+
+    c_valide = Constat(
+        constat_id="cst_ok",
+        agent_emetteur="coherence",
+        description="Constat valide.",
+        preuves=[Preuve(segment_id="seg_1", extrait="1500 euros", score_fusion=1.0)],
+    )
+    c_seg_inconnu = Constat(
+        constat_id="cst_seg",
+        agent_emetteur="coherence",
+        description="Segment inexistant.",
+        preuves=[Preuve(segment_id="seg_inexistant", extrait="1500 euros", score_fusion=1.0)],
+    )
+    c_extrait_faux = Constat(
+        constat_id="cst_ext",
+        agent_emetteur="coherence",
+        description="Extrait modifie.",
+        preuves=[Preuve(segment_id="seg_1", extrait="9999 euros", score_fusion=1.0)],
+    )
+    c_mixte = Constat(
+        constat_id="cst_mixte",
+        agent_emetteur="coherence",
+        description="Constat partiellement justifie.",
+        preuves=[
+            Preuve(segment_id="seg_1", extrait="1500 euros", score_fusion=1.0),
+            Preuve(segment_id="seg_1", extrait="extrait absent", score_fusion=0.5),
+        ],
+    )
+    c_sans_preuve = Constat(
+        constat_id="cst_vide",
+        agent_emetteur="coherence",
+        description="Constat sans preuve.",
+        preuves=[],
+    )
+    constats = [c_valide, c_seg_inconnu, c_extrait_faux, c_mixte, c_sans_preuve]
+
+    executer_agent_verificateur(
+        [p_valide, p_seg_inconnu, p_extrait_modifie, p_extrait_vide, p_sans_preuve],
+        segs_map,
+        configuration,
+        constats=constats,
+    )
+
+    assert p_valide.etat == "en_attente"
+    for p_err in (p_seg_inconnu, p_extrait_modifie, p_extrait_vide):
+        assert p_err.etat == "ecartee_par_verification"
+        assert "preuve_invalide" in p_err.drapeaux_revue
+        assert p_err.historique[-1].motif == "preuve_invalide"
+    assert p_sans_preuve.etat == "ecartee_par_verification"
+    assert "preuve_manquante" in p_sans_preuve.drapeaux_revue
+
+    ids_constats = [c.constat_id for c in constats]
+    assert ids_constats == ["cst_ok", "cst_mixte"]
+    assert len(c_mixte.preuves) == 1
+    assert c_mixte.preuves[0].extrait == "1500 euros"
+    assert "preuve(s) invalide(s) ecartee(s)" in c_mixte.description
+
+
+def test_p1_partage_index_bm25_unique_dans_dag_et_preuves_heuristiques(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifie qu'un seul IndexBM25 est construit par analyse et que chaque proposition porte des preuves exactes."""
+    import asyncio
+
+    from docagent.fournisseur import gemini as mod_gemini
+    from docagent.noyau.schemas import RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = (
+        "Au jour d'aujourd'hui, le le budget prevu en 2025 est de 1000 euros.\n\n"
+        "Dans le but de livrer en 2026, le cout final annonce atteint 1500 euros.\n\n"
+        "Troisieme paragraphe sans titre de section pour declencher l'agent structurer.\n"
+    ).encode("utf-8")
+    doc = mod_coord.importer_document(depot, "p1.md", contenu, configuration)
+
+    constructions_bm25: list[IndexBM25] = []
+    classe_reelle = IndexBM25
+
+    def _compteur_bm25(segments: list[Segment]) -> IndexBM25:
+        inst = classe_reelle(segments)
+        constructions_bm25.append(inst)
+        return inst
+
+    monkeypatch.setattr(mod_coord, "IndexBM25", _compteur_bm25)
+    monkeypatch.setattr(mod_gemini, "IndexBM25", _compteur_bm25)
+
+    # 1. Analyse heuristique complete : 1 seule construction BM25 + preuves sur toutes les propositions
+    analyse_heur = asyncio.run(
+        mod_coord.lancer_analyse(depot, doc.doc_id, RequeteAnalyse(version=1), configuration)
+    )
+    assert analyse_heur.etat == "terminee"
+    assert len(constructions_bm25) == 1
+    segments_map = {s.segment_id: s for s in depot.segments[(doc.doc_id, 1)]}
+    props = [depot.propositions[pid] for pid in depot.propositions_par_doc[doc.doc_id]]
+    assert len(props) >= 3
+    for prop in props:
+        assert prop.etat == "en_attente"
+        assert len(prop.preuves) >= 1
+        for pr in prop.preuves:
+            assert pr.segment_id in segments_map
+            assert pr.extrait in segments_map[pr.segment_id].texte
+    for cst in analyse_heur.constats:
+        assert len(cst.preuves) >= 1
+        for pr in cst.preuves:
+            assert pr.segment_id in segments_map
+            assert pr.extrait in segments_map[pr.segment_id].texte
+
+    # 2. Analyse avec AdaptateurGemini (editeur, coherence, structurer, synthese) : toujours 1 seule construction BM25
+    constructions_bm25.clear()
+
+    class FauxInteractions:
+        """Double local retournant des sorties vides valides pour tester le partage BM25."""
+
+        def create(self, **parametres: Any) -> SimpleNamespace:
+            schema_props = parametres["response_format"]["schema"].get("properties", {})
+            if "synthese" in schema_props:
+                payload: dict[str, Any] = {"synthese": "Synthese verifiee."}
+            elif "constats" in schema_props:
+                payload = {"constats": [], "propositions": []}
+            else:
+                payload = {"propositions": []}
+            return SimpleNamespace(output_text=json.dumps(payload))
+
+    adaptateur = AdaptateurGemini(
+        cle_api="cle-de-test-non-reelle",
+        modele="modele-test",
+        delai_max_secondes=1.0,
+        nombre_max_sources=4,
+        nombre_max_propositions=4,
+        client=SimpleNamespace(interactions=FauxInteractions()),
+    )
+    analyse_gem = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={
+                "editeur": adaptateur.executer_avec_repli,
+                "coherence": adaptateur.executer_coherence_avec_repli,
+                "structurer": adaptateur.executer_structurer_avec_repli,
+                "synthese": adaptateur.generer_synthese,
+            },
+        )
+    )
+    assert analyse_gem.etat == "terminee"
+    assert len(constructions_bm25) == 1
+
+
+def test_p1_constats_invalides_et_mixtes_traces_bout_en_bout_dans_lancer_analyse() -> None:
+    """Verifie la tracabilite explicite des constats ecartes et avertis dans la reponse d'analyse."""
+    import asyncio
+
+    from docagent.noyau.schemas import Constat, Preuve, RequeteAnalyse
+    from docagent.orchestration import coordinateur as mod_coord
+    from docagent.stockage.memoire import DepotMemoire
+
+    configuration = charger_configuration(RACINE / "config")
+    depot = DepotMemoire()
+    contenu = b"# Note\n\nLe budget valide pour 2026 est de 1500 euros.\n"
+    doc = mod_coord.importer_document(depot, "constats.md", contenu, configuration)
+    seg_id = depot.segments[(doc.doc_id, 1)][0].segment_id
+
+    def _coherence_avec_constats_invalides(
+        _doc_id: str,
+        _version: int,
+        _segments: list[Segment],
+        _index_bm25: IndexBM25,
+        _cfg: Any,
+    ) -> tuple[list[Proposition], list[Constat]]:
+        return (
+            [],
+            [
+                Constat(
+                    constat_id="cst_sans_preuve",
+                    agent_emetteur="coherence",
+                    description="Constat sans preuve.",
+                    preuves=[],
+                ),
+                Constat(
+                    constat_id="cst_tout_invalide",
+                    agent_emetteur="coherence",
+                    description="Constat avec preuve fausse.",
+                    preuves=[
+                        Preuve(
+                            segment_id=seg_id,
+                            extrait="montant invente 9999 euros",
+                            score_fusion=1.0,
+                        )
+                    ],
+                ),
+                Constat(
+                    constat_id="cst_mixte_e2e",
+                    agent_emetteur="coherence",
+                    description="Constat mixte.",
+                    preuves=[
+                        Preuve(segment_id=seg_id, extrait="1500 euros", score_fusion=1.0),
+                        Preuve(segment_id="seg_inexistant", extrait="faux", score_fusion=0.5),
+                    ],
+                ),
+                Constat(
+                    constat_id="cst_valide_e2e",
+                    agent_emetteur="coherence",
+                    description="Constat entierement valide.",
+                    preuves=[Preuve(segment_id=seg_id, extrait="2026", score_fusion=1.0)],
+                ),
+            ],
+        )
+
+    analyse = asyncio.run(
+        mod_coord.lancer_analyse(
+            depot,
+            doc.doc_id,
+            RequeteAnalyse(version=1),
+            configuration,
+            executeurs_personnalises={"coherence": _coherence_avec_constats_invalides},
+        )
+    )
+    assert analyse.etat == "terminee"
+    ids_conserves = [c.constat_id for c in analyse.constats]
+    assert ids_conserves == ["cst_mixte_e2e", "cst_valide_e2e"]
+
+    cst_mixte = next(c for c in analyse.constats if c.constat_id == "cst_mixte_e2e")
+    assert len(cst_mixte.preuves) == 1
+    assert cst_mixte.preuves[0].extrait == "1500 euros"
+    assert "preuve(s) invalide(s) ecartee(s)" in cst_mixte.description
+
+    tache_verif = next(t for t in analyse.taches if t.nom == "verificateur")
+    assert tache_verif.etat == "terminee"
+    assert tache_verif.erreur is not None
+    assert tache_verif.erreur["code"] == "PREUVES_CONSTATS_INVALIDEES"
+    assert tache_verif.erreur["constats_ecartes"] == [
+        {"constat_id": "cst_sans_preuve", "motif": "preuve_manquante"},
+        {"constat_id": "cst_tout_invalide", "motif": "preuve_invalide"},
+    ]
+    assert tache_verif.erreur["constats_avertis"] == ["cst_mixte_e2e"]
+
+
+def test_p1_bm25_classement_cible_sans_structure_scission_et_repli_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifie le classement BM25 au-dela de nombre_max_sources, les docs sans structure, scission et repli Gemini."""
+    from docagent.agents.heuristiques import executer_agent_structurer
+    from docagent.fournisseur import gemini as mod_gemini
+    from docagent.fournisseur.gemini import CitationGemini
+
+    configuration = charger_configuration(RACINE / "config")
+
+    # 1. Document depassant nombre_max_sources=3 : segments pertinents places en fin doivent etre selectionnes
+    segments_nombreux: list[Segment] = []
+    for idx in range(1, 9):
+        texte_bruit = f"Dans le texte de la note numero {idx}, le contenu general reste banal."
+        segments_nombreux.append(
+            Segment(
+                segment_id=f"seg_bruit_{idx}",
+                doc_id="doc_rank",
+                version=1,
+                ordre=idx,
+                texte=texte_bruit,
+                hash_contenu=f"hb_{idx}",
+                position_source=PositionSource(debut=0, fin=len(texte_bruit), paragraphe=idx),
+            )
+        )
+    texte_budget = "Le budget plafond de cette enveloppe atteint 42000 euros."
+    texte_date = "La date de livraison calendrier est fixee a l'annee 2027."
+    texte_edit = "Aujourd'hui la formulation lourde nuit a la clarte et la redaction."
+    segments_nombreux.extend(
+        [
+            Segment(
+                segment_id="seg_cible_budget",
+                doc_id="doc_rank",
+                version=1,
+                ordre=9,
+                texte=texte_budget,
+                hash_contenu="h_bud",
+                position_source=PositionSource(debut=0, fin=len(texte_budget), paragraphe=9),
+            ),
+            Segment(
+                segment_id="seg_cible_date",
+                doc_id="doc_rank",
+                version=1,
+                ordre=10,
+                texte=texte_date,
+                hash_contenu="h_dat",
+                position_source=PositionSource(debut=0, fin=len(texte_date), paragraphe=10),
+            ),
+            Segment(
+                segment_id="seg_cible_edit",
+                doc_id="doc_rank",
+                version=1,
+                ordre=11,
+                texte=texte_edit,
+                hash_contenu="h_ed",
+                position_source=PositionSource(debut=0, fin=len(texte_edit), paragraphe=11),
+            ),
+        ]
+    )
+
+    class _ClientEchec:
+        def create(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("Fournisseur indisponible simule")
+
+    adaptateur = AdaptateurGemini(
+        cle_api="cle-de-test-non-reelle",
+        modele="modele-test",
+        delai_max_secondes=1.0,
+        nombre_max_sources=3,
+        nombre_max_propositions=4,
+        client=SimpleNamespace(interactions=_ClientEchec()),
+    )
+    index_partage = IndexBM25(segments_nombreux)
+
+    ids_coherence = [
+        seg.segment_id
+        for seg, _r, _s in adaptateur._selectionner_passages_bm25(
+            segments_nombreux, index_bm25=index_partage, role="coherence"
+        )
+    ]
+    assert "seg_cible_budget" in ids_coherence
+    assert "seg_cible_date" in ids_coherence
+
+    ids_editeur = [
+        seg.segment_id
+        for seg, _r, _s in adaptateur._selectionner_passages_bm25(
+            segments_nombreux, index_bm25=index_partage, role="editeur"
+        )
+    ]
+    assert ids_editeur[0] == "seg_cible_edit"
+
+    # 2. Document sans structure explicite + paragraphe long (scission) -> complement conservateur et preuves exactes
+    texte_long = "Paragraphe dense sans titre ni mot-cle structurel. " * 12
+    segs_sans_struct = [
+        Segment(
+            segment_id=f"seg_nu_{i}",
+            doc_id="doc_nu",
+            version=1,
+            chemin_section=[],
+            ordre=i,
+            texte=texte_long if i == 1 else f"Bloc simple numero {i} sans balisage.",
+            hash_contenu=f"hnu_{i}",
+            position_source=PositionSource(debut=0, fin=40, paragraphe=i),
+        )
+        for i in range(1, 4)
+    ]
+    index_nu = IndexBM25(segs_sans_struct)
+    passages_nu = adaptateur._selectionner_passages_bm25(
+        segs_sans_struct, index_bm25=index_nu, role="structurer"
+    )
+    assert len(passages_nu) == 3
+
+    props_struct = executer_agent_structurer(
+        "doc_nu", 1, segs_sans_struct, configuration, index_bm25=index_nu
+    )
+    operations = {p.detail_structurel.operation for p in props_struct if p.detail_structurel}
+    assert {"ajout_section", "scission"}.issubset(operations)
+    segs_nu_map = {s.segment_id: s for s in segs_sans_struct}
+    for prop in props_struct:
+        assert len(prop.preuves) >= 1
+        assert all(pr.extrait in segs_nu_map[pr.segment_id].texte for pr in prop.preuves)
+
+    # 3. Citations composees uniquement d'espaces rejetees par _valider_citations
+    par_id = {"seg_nu_1": (segs_sans_struct[0], 1, 1.0)}
+    assert (
+        adaptateur._valider_citations(
+            [CitationGemini(segment_id="seg_nu_1", extrait="   ")], par_id
+        )
+        is None
+    )
+
+    # 4. Repli Gemini -> heuristique transmet index_bm25 sans reconstruire IndexBM25
+    reconstructions: list[object] = []
+    monkeypatch.setattr(
+        mod_gemini, "IndexBM25", lambda segs: reconstructions.append(segs) or IndexBM25(segs)
+    )
+    res_ed = adaptateur.executer_avec_repli(
+        "doc_nu", 1, segs_sans_struct, configuration, index_bm25=index_nu
+    )
+    res_st = adaptateur.executer_structurer_avec_repli(
+        "doc_nu", 1, segs_sans_struct, configuration, index_bm25=index_nu
+    )
+    assert res_ed.mode_traitement == "heuristique"
+    assert res_st.mode_traitement == "heuristique"
+    assert reconstructions == []
+
+
+
+
 
 

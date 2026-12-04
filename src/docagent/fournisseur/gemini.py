@@ -32,6 +32,25 @@ from docagent.recherche.bm25 import IndexBM25
 
 JOURNAL: logging.Logger = logging.getLogger("docagent.fournisseur.gemini")
 TModeleSortie = TypeVar("TModeleSortie", bound=BaseModel)
+_REQUETES_BM25_PAR_ROLE: dict[str, tuple[str, ...]] = {
+    "editeur": (
+        "aujourd hui but pouvoir formulation redaction clarte repetition",
+    ),
+    "coherence": (
+        "budget montant cout prix euros total plafond enveloppe",
+        "date annee calendrier livraison echeance delai",
+        "objectif version risque exigence decision resultat",
+    ),
+    "structurer": (
+        "introduction conclusion synthese resume objectif contexte plan section annexe",
+    ),
+    "synthese": (
+        "objectif conclusion resume budget date resultat decision projet",
+    ),
+}
+_MARQUEUR_AVERTISSEMENT_VERIF: str = (
+    "[Avertissement verification : preuve(s) invalide(s) ecartee(s)]"
+)
 
 
 class ErreurFournisseurGemini(Exception):
@@ -202,18 +221,29 @@ class AdaptateurGemini:
         segments: list[Segment],
         configuration: ConfigurationGlobale,
         annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
     ) -> ResultatAgent:
         """Execute Gemini et revient aux heuristiques en cas d'indisponibilite."""
         if annulation is not None and annulation.is_set():
             return ResultatAgent(propositions=[], mode_traitement="heuristique")
         try:
             propositions = self.generer_propositions(
-                doc_id, version, segments, configuration, annulation
+                doc_id,
+                version,
+                segments,
+                configuration,
+                annulation,
+                index_bm25=index_bm25,
             )
         except ErreurFournisseurGemini as exc:
             JOURNAL.warning("Repli Gemini vers heuristique (code=%s)", exc.code)
             propositions = executer_agent_editeur(
-                doc_id, version, segments, configuration, annulation=annulation
+                doc_id,
+                version,
+                segments,
+                configuration,
+                annulation=annulation,
+                index_bm25=index_bm25,
             )
             return ResultatAgent(
                 propositions=propositions,
@@ -229,26 +259,15 @@ class AdaptateurGemini:
         segments: list[Segment],
         configuration: ConfigurationGlobale,
         annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
     ) -> list[Proposition]:
         """Appelle Gemini sur des passages BM25 et ne conserve que les citations exactes."""
-        index = IndexBM25(segments)
-        segments_par_id = {segment.segment_id: segment for segment in segments}
-        passages: dict[str, tuple[Segment, int, float]] = {}
-        for segment in segments:
-            if annulation is not None and annulation.is_set():
-                raise ErreurFournisseurGemini("ANALYSE_ANNULEE", "Analyse annulee.")
-            for resultat in index.rechercher(segment.texte[:240], k=3):
-                cible = segments_par_id.get(resultat.segment_id)
-                if cible is not None and resultat.segment_id not in passages:
-                    passages[resultat.segment_id] = (
-                        cible,
-                        resultat.rang_lexical or 1,
-                        resultat.score_fusion,
-                    )
-        passages_tries = sorted(
-            passages.values(),
-            key=lambda item: (item[1], -item[2], item[0].segment_id),
-        )[: self._nombre_max_sources]
+        passages_tries = self._selectionner_passages_bm25(
+            segments,
+            annulation=annulation,
+            index_bm25=index_bm25,
+            role="editeur",
+        )
         if not passages_tries:
             return []
 
@@ -326,24 +345,8 @@ class AdaptateurGemini:
             debut = segment_cible.texte.find(candidat.extrait_original)
             if debut < 0 or candidat.texte_propose == candidat.extrait_original:
                 continue
-            preuves: list[Preuve] = []
-            citations_valides = True
-            for citation in candidat.citations:
-                source = par_id_recupere.get(citation.segment_id)
-                if source is None or citation.extrait not in source[0].texte:
-                    citations_valides = False
-                    break
-                source_segment, rang, score = source
-                preuves.append(
-                    Preuve(
-                        segment_id=source_segment.segment_id,
-                        extrait=citation.extrait,
-                        rang_dense=None,
-                        rang_lexical=rang,
-                        score_fusion=score,
-                    )
-                )
-            if not citations_valides or not preuves:
+            preuves = self._valider_citations(candidat.citations, par_id_recupere)
+            if preuves is None:
                 continue
             propositions.append(
                 Proposition(
@@ -387,26 +390,91 @@ class AdaptateurGemini:
         segments: list[Segment],
         annulation: threading.Event | None = None,
         index_bm25: IndexBM25 | None = None,
+        role: str = "editeur",
+        requetes_supplementaires: list[str] | None = None,
     ) -> list[tuple[Segment, int, float]]:
-        """Selectionne les passages les plus pertinents via BM25 dans la limite configuree."""
+        """Selectionne les passages les plus pertinents via l'index BM25 partage et des requetes ciblees."""
+        if not segments:
+            return []
         index = index_bm25 if index_bm25 is not None else IndexBM25(segments)
         segments_par_id = {segment.segment_id: segment for segment in segments}
-        passages: dict[str, tuple[Segment, int, float]] = {}
-        for segment in segments:
+        # Normalisation par score max de chaque requete pour comparer equitablement
+        # des requetes de longueurs differentes tout en conservant le score BM25 reel.
+        passages_cibles: dict[str, tuple[float, int, float, Segment]] = {}
+
+        requetes: list[str] = list(_REQUETES_BM25_PAR_ROLE.get(role, ()))
+        if requetes_supplementaires:
+            requetes.extend(req for req in requetes_supplementaires if req.strip())
+
+        for requete in requetes:
             if annulation is not None and annulation.is_set():
                 raise ErreurFournisseurGemini("ANALYSE_ANNULEE", "Analyse annulee.")
-            for resultat in index.rechercher(segment.texte[:240], k=3):
+            resultats_req = index.rechercher(requete, k=self._nombre_max_sources)
+            if not resultats_req:
+                continue
+            max_score_req: float = max(r.score_fusion for r in resultats_req)
+            if max_score_req <= 0.0:
+                continue
+            for resultat in resultats_req:
                 cible = segments_par_id.get(resultat.segment_id)
-                if cible is not None and resultat.segment_id not in passages:
-                    passages[resultat.segment_id] = (
-                        cible,
-                        resultat.rang_lexical or 1,
-                        resultat.score_fusion,
+                if cible is None:
+                    continue
+                rang = resultat.rang_lexical or 1
+                score_norm = resultat.score_fusion / max_score_req
+                existant = passages_cibles.get(resultat.segment_id)
+                if existant is None or (
+                    score_norm > existant[0]
+                    or (
+                        score_norm == existant[0]
+                        and (
+                            rang < existant[1]
+                            or (rang == existant[1] and resultat.score_fusion > existant[2])
+                        )
                     )
-        return sorted(
-            passages.values(),
-            key=lambda item: (item[1], -item[2], item[0].segment_id),
-        )[: self._nombre_max_sources]
+                ):
+                    passages_cibles[resultat.segment_id] = (
+                        score_norm,
+                        rang,
+                        resultat.score_fusion,
+                        cible,
+                    )
+
+        selection: list[tuple[Segment, int, float]] = [
+            (seg, rang, score_brut)
+            for _score_norm, rang, score_brut, seg in sorted(
+                passages_cibles.values(),
+                key=lambda item: (-item[0], item[1], -item[2], item[3].segment_id),
+            )[: self._nombre_max_sources]
+        ]
+
+        if len(selection) < min(len(segments), self._nombre_max_sources):
+            deja_pris = {seg.segment_id for seg, _rang, _score in selection}
+            complements: dict[str, tuple[Segment, int, float]] = {}
+            for segment in segments:
+                if annulation is not None and annulation.is_set():
+                    raise ErreurFournisseurGemini("ANALYSE_ANNULEE", "Analyse annulee.")
+                if segment.segment_id in deja_pris:
+                    continue
+                for resultat in index.rechercher(segment.texte[:240], k=3):
+                    cible = segments_par_id.get(resultat.segment_id)
+                    if (
+                        cible is not None
+                        and resultat.segment_id not in deja_pris
+                        and resultat.segment_id not in complements
+                    ):
+                        complements[resultat.segment_id] = (
+                            cible,
+                            resultat.rang_lexical or 1,
+                            resultat.score_fusion,
+                        )
+            selection.extend(
+                sorted(
+                    complements.values(),
+                    key=lambda item: (item[1], -item[2], item[0].segment_id),
+                )[: self._nombre_max_sources - len(selection)]
+            )
+
+        return selection
 
     def _appeler_sortie_structuree(
         self,
@@ -464,7 +532,11 @@ class AdaptateurGemini:
         preuves: list[Preuve] = []
         for citation in citations:
             source = par_id_recupere.get(citation.segment_id)
-            if source is None or citation.extrait not in source[0].texte:
+            if (
+                source is None
+                or not citation.extrait.strip()
+                or citation.extrait not in source[0].texte
+            ):
                 return None
             source_segment, rang, score = source
             preuves.append(
@@ -489,7 +561,10 @@ class AdaptateurGemini:
     ) -> tuple[list[Proposition], list[Constat]]:
         """Detecte contradictions, informations manquantes et incoherences via Gemini."""
         passages_tries = self._selectionner_passages_bm25(
-            segments, annulation=annulation, index_bm25=index_bm25
+            segments,
+            annulation=annulation,
+            index_bm25=index_bm25,
+            role="coherence",
         )
         if not passages_tries:
             return [], []
@@ -624,9 +699,15 @@ class AdaptateurGemini:
         segments: list[Segment],
         configuration: ConfigurationGlobale,
         annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
     ) -> list[Proposition]:
         """Propose une structuration adaptee aux passages non structures via Gemini."""
-        passages_tries = self._selectionner_passages_bm25(segments, annulation=annulation)
+        passages_tries = self._selectionner_passages_bm25(
+            segments,
+            annulation=annulation,
+            index_bm25=index_bm25,
+            role="structurer",
+        )
         if not passages_tries:
             return []
 
@@ -709,18 +790,29 @@ class AdaptateurGemini:
         segments: list[Segment],
         configuration: ConfigurationGlobale,
         annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
     ) -> ResultatAgent:
         """Execute la structuration via Gemini avec repli heuristique."""
         if annulation is not None and annulation.is_set():
             return ResultatAgent(propositions=[], mode_traitement="heuristique")
         try:
             propositions = self.generer_structure(
-                doc_id, version, segments, configuration, annulation=annulation
+                doc_id,
+                version,
+                segments,
+                configuration,
+                annulation=annulation,
+                index_bm25=index_bm25,
             )
         except ErreurFournisseurGemini as exc:
             JOURNAL.warning("Repli structurer Gemini vers heuristique (code=%s)", exc.code)
             propositions = executer_agent_structurer(
-                doc_id, version, segments, configuration, annulation=annulation
+                doc_id,
+                version,
+                segments,
+                configuration,
+                annulation=annulation,
+                index_bm25=index_bm25,
             )
             return ResultatAgent(
                 propositions=propositions,
@@ -734,9 +826,20 @@ class AdaptateurGemini:
         segments: list[Segment],
         constats: list[Constat],
         annulation: threading.Event | None = None,
+        index_bm25: IndexBM25 | None = None,
     ) -> str:
         """Genere une synthese concise et fidele du document via Gemini."""
-        passages_tries = self._selectionner_passages_bm25(segments, annulation=annulation)
+        requetes_constats = [
+            c.description.replace(_MARQUEUR_AVERTISSEMENT_VERIF, "").strip()
+            for c in constats[:4]
+        ]
+        passages_tries = self._selectionner_passages_bm25(
+            segments,
+            annulation=annulation,
+            index_bm25=index_bm25,
+            role="synthese",
+            requetes_supplementaires=requetes_constats,
+        )
         if not passages_tries:
             return ""
         contexte = [

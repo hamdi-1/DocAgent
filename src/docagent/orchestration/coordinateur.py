@@ -50,18 +50,28 @@ def _appeler_agent_sync(
     fonction: Callable[..., Any],
     *args: Any,
     annulation: threading.Event,
+    **options: Any,
 ) -> Any:
-    """Appelle une fonction d'agent en lui passant le signal d'annulation si accepte."""
+    """Appelle une fonction d'agent en lui passant les options nommees qu'elle accepte."""
     try:
         parametres = inspect.signature(fonction).parameters
-        accepte_annulation = "annulation" in parametres or any(
+        accepte_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in parametres.values()
         )
     except (TypeError, ValueError):
-        accepte_annulation = False
-    if accepte_annulation:
-        return fonction(*args, annulation=annulation)
-    return fonction(*args)
+        parametres = {}
+        accepte_var_kw = False
+    toutes_options: dict[str, Any] = {"annulation": annulation, **options}
+    kwargs_filtres: dict[str, Any] = {
+        cle: valeur
+        for cle, valeur in toutes_options.items()
+        if accepte_var_kw
+        or (
+            cle in parametres
+            and parametres[cle].kind != inspect.Parameter.POSITIONAL_ONLY
+        )
+    }
+    return fonction(*args, **kwargs_filtres)
 
 
 def _consommer_exception_tache(tache: asyncio.Task[Any]) -> None:
@@ -256,11 +266,11 @@ async def lancer_analyse(
     if executeurs_personnalises:
         registre.update(executeurs_personnalises)
 
-    # Graphe de dependances conforme a ARCHITECTURE.md §6.2 (DEC-102)
+    # Graphe de dependances avec partage unique de l'index BM25 (DEC-102, P1)
     graphe: dict[str, set[str]] = {
         "indexation": set(),
-        "structurer": set(),
-        "editeur": set(),
+        "structurer": {"indexation"},
+        "editeur": {"indexation"},
         "coherence": {"indexation"},
         "verificateur": {"structurer", "editeur", "coherence"},
     }
@@ -269,6 +279,7 @@ async def lancer_analyse(
 
     propositions_collectees: list[Proposition] = []
     constats_collectes: list[Constat] = []
+    rapport_verif: dict[str, Any] = {}
     erreurs_partielles: bool = False
     annulation_effective: bool = False
     index_bm25: IndexBM25 | None = None
@@ -298,6 +309,7 @@ async def lancer_analyse(
                     segments,
                     configuration,
                     annulation=ev_thread,
+                    index_bm25=index_bm25,
                 )
             )
         if nom == "editeur":
@@ -310,6 +322,7 @@ async def lancer_analyse(
                     segments,
                     configuration,
                     annulation=ev_thread,
+                    index_bm25=index_bm25,
                 )
             )
         if nom == "coherence":
@@ -334,14 +347,32 @@ async def lancer_analyse(
                 segments_par_id,
                 configuration,
                 annulation=ev_thread,
+                constats=constats_collectes,
+                rapport_verification=rapport_verif,
             )
         )
+
+    def _construire_trace_verif_constats() -> dict[str, Any] | None:
+        """Construit un detail de tracabilite lorsque des constats ont ete ecartes ou signales."""
+        ecartes = rapport_verif.get("constats_ecartes") or []
+        avertis = rapport_verif.get("constats_avertis") or []
+        if not ecartes and not avertis:
+            return None
+        return {
+            "code": "PREUVES_CONSTATS_INVALIDEES",
+            "message": (
+                f"{len(ecartes)} constat(s) ecarte(s) et "
+                f"{len(avertis)} constat(s) signale(s) pour preuve(s) invalide(s) ou absente(s)."
+            ),
+            "constats_ecartes": list(ecartes),
+            "constats_avertis": list(avertis),
+        }
 
     def _integrer_resultat_noeud(nom: str, resultat: Any) -> None:
         """Enregistre le resultat type d'un noeud termine sans erreur."""
         nonlocal index_bm25
         mode_tache: str = "heuristique"
-        erreur_tache: dict[str, str] | None = None
+        erreur_tache: dict[str, Any] | None = None
         if nom == "indexation":
             index_bm25 = resultat
             if doc_id in depot.documents:
@@ -371,6 +402,8 @@ async def lancer_analyse(
                 props, csts = resultat
                 propositions_collectees.extend(props)
                 constats_collectes.extend(csts)
+        elif nom == "verificateur":
+            erreur_tache = _construire_trace_verif_constats()
         analyse.taches.append(
             TacheAnalyse(
                 nom=nom,
@@ -541,13 +574,26 @@ async def lancer_analyse(
         verif_terminee = any(
             t.nom == "verificateur" and t.etat == "terminee" for t in analyse.taches
         )
-        if propositions_collectees and "verificateur" in agents_demandes and not verif_terminee:
+        if (
+            (propositions_collectees or constats_collectes)
+            and "verificateur" in agents_demandes
+            and not verif_terminee
+        ):
             await asyncio.to_thread(
                 executer_agent_verificateur,
                 propositions_collectees,
                 segments_par_id,
                 configuration,
+                None,
+                constats_collectes,
+                rapport_verif,
             )
+            trace_verif = _construire_trace_verif_constats()
+            if trace_verif is not None:
+                for tache in analyse.taches:
+                    if tache.nom == "verificateur" and tache.erreur is None:
+                        tache.erreur = trace_verif
+                        break
 
         async with depot.obtenir_verrou(doc_id):
             if doc_id in depot.documents:
@@ -600,6 +646,7 @@ async def lancer_analyse(
                         segments,
                         constats_collectes,
                         annulation=controle.evenement_thread,
+                        index_bm25=index_bm25,
                     ),
                     timeout=max(0.5, echeance - time.monotonic()),
                 )
